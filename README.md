@@ -86,6 +86,16 @@ example/src    its Admin → Email page, typechecked only
   the final outcome**, never between retries. A sign-in Google stopped accepting fails everything
   queued for that sender at once, and the sender line shows why. A file that can't be fetched fails
   that email only.
+- **Daily caps and Gmail's limits.** `dailyCap` on a sender line (in `defineMailConfig`) holds the
+  line once its Google account has sent that many emails that UTC day, counting every line on the
+  account (Google's limit is the account's), until the next UTC midnight. Held email stays queued:
+  it isn't failed, the wait isn't an attempt, and the drain is scheduled for when the line is let
+  go. Gmail refusing for a sending limit (429, or 403 with `dailyLimitExceeded`,
+  `rateLimitExceeded`, "limit exceeded"...) holds the line the same way: until the time Google
+  gives, else the next UTC day for the daily limit, else 15 minutes. Admin's Senders tab shows
+  each account's count today and "Held until ...", and the log marks each waiting email.
+  `GMAIL_DAILY_LIMITS` (`@earthdance/mail/core`) has Google's numbers (Workspace 2000, personal
+  500); Google counts a rolling 24 hours, so set a cap a little under them.
 - `guard` is asked before each attempt whether the email is still wanted (e.g. the offer wasn't
   withdrawn); if not, the email is cancelled quietly. `chain`: queueing an email with the same chain
   cancels an older one still queued, so pressing Resend during retries sends once.

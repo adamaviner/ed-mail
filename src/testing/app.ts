@@ -8,8 +8,9 @@ import { AttachmentSkipped, Mail, type MailOptions, guardArgs, settledArgs } fro
 import mailTest from '../test.js'
 
 export const config = defineMailConfig({
-  senders: { accounts: { title: 'Account emails' }, welcome: { title: 'Emails to registrants' } },
+  senders: { accounts: { title: 'Account emails' }, welcome: { title: 'Emails to registrants' }, bulk: { title: 'Newsletters', dailyCap: 2 } },
   kinds: {
+    'news.letter': { sender: 'bulk', title: 'Newsletter', when: 'When an admin sends one.' },
     'accounts.verify': { sender: 'accounts', title: 'Confirm your email', when: 'On sign-up.' },
     'demo.offer': {
       sender: 'welcome',
@@ -116,14 +117,14 @@ export const defined = app.defineModules({
     }),
     /** Queues a blast the way an app's page-at-a-time mutation would. */
     blast: app.mutation({
-      args: { batch: v.string(), to: v.array(v.string()) },
-      handler: async (ctx, { batch, to }) =>
+      args: { batch: v.string(), to: v.array(v.string()), sender: v.optional(v.string()) },
+      handler: async (ctx, { batch, to, sender = 'welcome' }) =>
         await mail.enqueueMany(
           ctx,
           batch,
           to.map((address) => ({
             kind: 'accounts.verify' as const,
-            sender: 'welcome' as const,
+            sender: sender as 'welcome',
             to: address,
             subject: 'News',
             text: 'Hello',

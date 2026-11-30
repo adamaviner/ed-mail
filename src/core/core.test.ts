@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { defineMailConfig, textProblem } from './config.js'
-import { GoogleError, accessToken, exchangeCode } from './google.js'
+import { GoogleError, accessToken, exchangeCode, quotaOf } from './google.js'
+import { nextUtcDay, utcDay } from './quota.js'
 import { emailDocument } from './emailHtml.js'
 import { buildMime, listUnsubscribeProblem } from './mime.js'
 import { renderText } from './render.js'
@@ -61,6 +62,22 @@ describe('mime', () => {
       expect(buildMime({ ...mail, listUnsubscribe: { url } }, 'B')).not.toContain('List-Unsubscribe')
     }
     expect(listUnsubscribeProblem({ url: 'https://example.org/u', mailto: 'a@b.c\r\nBcc: x@y.z' })).toMatch(/email address/)
+  })
+})
+
+describe('Gmail’s limits', () => {
+  test('sending and rate limits are told apart from other refusals', () => {
+    expect(quotaOf(429, 'User-rate limit exceeded.  Retry after 2030-01-01T12:30:00.000Z', ['rateLimitExceeded'])).toEqual({ daily: false, retryAt: Date.parse('2030-01-01T12:30:00Z') })
+    expect(quotaOf(403, 'Daily user sending limit exceeded.', [])).toEqual({ daily: true })
+    expect(quotaOf(403, 'Forbidden', ['dailyLimitExceeded'])).toEqual({ daily: true })
+    expect(quotaOf(403, 'Insufficient Permission', ['insufficientPermissions'])).toBeUndefined()
+    expect(quotaOf(503, 'Backend Error', [])).toBeUndefined()
+  })
+
+  test('sends are counted by UTC day', () => {
+    const t = Date.parse('2030-01-01T23:59:00Z')
+    expect(utcDay(t)).toBe('2030-01-01')
+    expect(nextUtcDay(t)).toBe(Date.parse('2030-01-02T00:00:00Z'))
   })
 })
 

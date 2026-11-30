@@ -5,6 +5,7 @@ import { ConvexError, v } from 'convex/values'
 import type { Doc } from './_generated/dataModel.js'
 import { mutation, query, type QueryCtx } from './_generated/server.js'
 import { isEmail } from '../core/text.js'
+import { sentToday } from './quota.js'
 
 export const senderDoc = (ctx: QueryCtx, key: string) =>
   ctx.db
@@ -22,10 +23,15 @@ export const senderView = v.object({
   connectedBy: v.union(v.string(), v.null()),
   lastError: v.union(v.string(), v.null()),
   lastErrorAt: v.union(v.number(), v.null()),
+  /** Held (quota.ts): queued email waits until then, and why. */
+  heldUntil: v.union(v.number(), v.null()),
+  heldReason: v.union(v.string(), v.null()),
+  /** What the line's Google account sent today (UTC), on every line. */
+  sentToday: v.number(),
 })
 
 /** What anyone outside the worker may see of a sender: everything but the tokens. */
-export const shown = (s: Doc<'senders'>) => ({
+export const shown = (s: Doc<'senders'>, now: number, sent: number) => ({
   key: s.key,
   account: s.account,
   fromEmail: s.fromEmail ?? null,
@@ -35,13 +41,19 @@ export const shown = (s: Doc<'senders'>) => ({
   connectedBy: s.connectedBy ?? null,
   lastError: s.lastError ?? null,
   lastErrorAt: s.lastErrorAt ?? null,
+  heldUntil: s.heldUntil && s.heldUntil > now ? s.heldUntil : null,
+  heldReason: s.heldUntil && s.heldUntil > now ? (s.heldReason ?? null) : null,
+  sentToday: sent,
 })
 
 /** Every connected sender (a handful of rows). */
 export const list = query({
   args: {},
   returns: v.array(senderView),
-  handler: async (ctx) => (await ctx.db.query('senders').collect()).map(shown),
+  handler: async (ctx) => {
+    const now = Date.now()
+    return await Promise.all((await ctx.db.query('senders').collect()).map(async (s) => shown(s, now, await sentToday(ctx, s.account, now))))
+  },
 })
 
 /** The whole row, tokens included: only for the app's worker and sendNow. */

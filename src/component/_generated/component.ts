@@ -50,8 +50,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       begin: FunctionReference<
         "mutation",
         "internal",
-        { id: string; leaseId: string; now: number; senderKey: string },
-        "go" | "skip" | "lost",
+        {
+          dailyCap?: number;
+          id: string;
+          leaseId: string;
+          now: number;
+          senderKey: string;
+        },
+        "go" | "skip" | "lost" | "held",
         Name
       >;
       cancel: FunctionReference<
@@ -66,12 +72,14 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           batch: number;
+          dailyCap?: number;
           leaseId: string;
           now: number;
           senderKey: string;
           senderTitle: string;
         },
         | { state: "notMine" }
+        | { state: "held"; until: number }
         | {
             settled: Array<{
               error?: string;
@@ -97,6 +105,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                   filename: string;
                   size: number;
                 }>;
+                heldUntil: number | null;
                 id: string;
                 kind: string;
                 listUnsubscribe: { mailto?: string; url: string } | null;
@@ -177,6 +186,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           createdAt: number;
           error: string | null;
           files: Array<{ contentType: string; filename: string; size: number }>;
+          heldUntil: number | null;
           id: string;
           kind: string;
           listUnsubscribe: { mailto?: string; url: string } | null;
@@ -306,6 +316,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           createdAt: number;
           error: string | null;
           files: Array<{ contentType: string; filename: string; size: number }>;
+          heldUntil: number | null;
           id: string;
           kind: string;
           listUnsubscribe: { mailto?: string; url: string } | null;
@@ -343,6 +354,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               filename: string;
               size: number;
             }>;
+            heldUntil: number | null;
             id: string;
             kind: string;
             listUnsubscribe: { mailto?: string; url: string } | null;
@@ -397,6 +409,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               filename: string;
               size: number;
             }>;
+            heldUntil: number | null;
             id: string;
             kind: string;
             listUnsubscribe: { mailto?: string; url: string } | null;
@@ -458,6 +471,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           createdAt: number;
           error: string | null;
           files: Array<{ contentType: string; filename: string; size: number }>;
+          heldUntil: number | null;
           id: string;
           kind: string;
           listUnsubscribe: { mailto?: string; url: string } | null;
@@ -520,6 +534,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           createdAt: number;
           error: string | null;
           files: Array<{ contentType: string; filename: string; size: number }>;
+          heldUntil: number | null;
           id: string;
           kind: string;
           listUnsubscribe: { mailto?: string; url: string } | null;
@@ -536,6 +551,21 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           to: Array<string>;
           warning: string | null;
         } | null,
+        Name
+      >;
+    };
+    quota: {
+      hold: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          leaseId: string;
+          now: number;
+          reason: string;
+          senderKey: string;
+          until: number;
+        },
+        null,
         Name
       >;
     };
@@ -616,10 +646,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connectedBy: string | null;
           fromEmail: string | null;
           fromName: string | null;
+          heldReason: string | null;
+          heldUntil: number | null;
           key: string;
           lastError: string | null;
           lastErrorAt: number | null;
           replyTo: string | null;
+          sentToday: number;
         }>,
         Name
       >;

@@ -36,7 +36,17 @@ export default defineSchema({
     drainLease: v.optional(v.object({ id: v.string(), until: v.number() })),
     /** When the takeover drain for a crashed one is scheduled (lease.ts). */
     watchdogAt: v.optional(v.number()),
+    /** Held (quota.ts): its daily cap was reached or Gmail said the account sent too much; queued email waits until then. */
+    heldUntil: v.optional(v.number()),
+    heldReason: v.optional(v.string()),
   }).index('by_key', ['key']),
+
+  /** How many emails a Google account sent on a UTC day, on every line (quota.ts). */
+  accountSends: defineTable({
+    account: v.string(),
+    day: v.string(),
+    count: v.number(),
+  }).index('by_account_day', ['account', 'day']),
 
   /** Google sign-ins in progress: the state sent to Google, hashed. */
   oauthStates: defineTable({

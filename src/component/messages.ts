@@ -3,12 +3,13 @@
 import { ConvexError, v } from 'convex/values'
 import { paginationOptsValidator, paginationResultValidator } from 'convex/server'
 import type { Doc, Id } from './_generated/dataModel.js'
-import { mutation, query, type MutationCtx } from './_generated/server.js'
+import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server.js'
 import { ensureDrain } from './lease.js'
 
 const drainToSchedule = v.object({ leaseId: v.string(), at: v.number() })
 import { callback, fileInfo, listUnsubscribe, messageStatus, ref } from './schema.js'
 import { senderDoc } from './senders.js'
+import { countSend } from './quota.js'
 import { MAX_ENQUEUE_MANY, addCounts, batchDoc, patchMessage, supersede } from './batches.js'
 
 export const messageView = v.object({
@@ -22,6 +23,8 @@ export const messageView = v.object({
   status: messageStatus,
   attempts: v.number(),
   nextAttemptAt: v.union(v.number(), v.null()),
+  /** A queued email whose line is held (quota.ts) waits until then; filled in by the log's queries. */
+  heldUntil: v.union(v.number(), v.null()),
   error: v.union(v.string(), v.null()),
   warning: v.union(v.string(), v.null()),
   ref: v.union(ref, v.null()),
@@ -49,6 +52,7 @@ export function view(m: Doc<'messages'>) {
     status: m.status,
     attempts: m.attempts,
     nextAttemptAt: m.status === 'queued' ? m.nextAttemptAt : null,
+    heldUntil: null,
     error: m.error ?? null,
     warning: m.warning ?? null,
     ref: m.ref ?? null,
@@ -210,6 +214,8 @@ export const finish = mutation({
   args: { id: v.id('messages'), error: v.optional(v.string()), warning: v.optional(v.string()), now: v.number() },
   returns: v.null(),
   handler: async (ctx, { id, error, warning, now }) => {
+    const m = await ctx.db.get(id)
+    if (m && !error) await countSend(ctx, m.senderKey, now)
     await ctx.db.patch(
       id,
       error ? { status: 'failed', error: error.slice(0, 1000), settledAt: now } : { status: 'sent', error: undefined, warning: warning?.slice(0, 1000), sentAt: now, settledAt: now },
@@ -242,6 +248,13 @@ export const getWithBody = query({
   },
 })
 
+/** The log's rows, each queued one with when its line is let go if the line is held. Senders are a handful of rows. */
+async function withHeld(ctx: QueryCtx, rows: Doc<'messages'>[]) {
+  const now = Date.now()
+  const held = new Map((await ctx.db.query('senders').collect()).filter((s) => (s.heldUntil ?? 0) > now).map((s) => [s.key, s.heldUntil!]))
+  return rows.map((m) => ({ ...view(m), heldUntil: m.status === 'queued' ? (held.get(m.senderKey) ?? null) : null }))
+}
+
 const filters = { status: v.optional(messageStatus), senderKey: v.optional(v.string()), kind: v.optional(v.string()), scope: v.optional(v.string()), batch: v.optional(v.string()) }
 
 /**
@@ -267,7 +280,7 @@ export const list = query({
       .order('desc')
       .filter((q) => q.and(status ? q.eq(q.field('status'), status) : true, senderKey ? q.eq(q.field('senderKey'), senderKey) : true, kind ? q.eq(q.field('kind'), kind) : true))
       .paginate(paginationOpts)
-    return { ...page, page: page.page.map(view) }
+    return { ...page, page: await withHeld(ctx, page.page) }
   },
 })
 
@@ -286,7 +299,7 @@ export const search = query({
         return s
       })
       .take(Math.min(limit ?? 50, 100))
-    return found.map(view)
+    return await withHeld(ctx, found)
   },
 })
 

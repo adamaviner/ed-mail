@@ -169,6 +169,78 @@ describe('batches', () => {
   })
 })
 
+describe('daily caps and Gmail’s limits', () => {
+  const HOUR = 60 * MINUTE
+  const tomorrow = Date.parse('2030-01-02T00:00:00Z')
+  const line = async (t: Awaited<ReturnType<typeof setup>>['t'], key: string) => (await t.query(api.mailAdmin.senders, { auth: ADMIN })).senders.find((s) => s.key === key)!
+
+  test('a line holds its email at its daily cap, counting every line on the account, and sends the rest the next day', async () => {
+    const { t, connect, settle, later, log, outcomes } = await setup()
+    await connect('welcome', 'c1')
+    await connect('bulk', 'c2') // the same Google account, so they share its count
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['a@example.org', 'b@example.org', 'c@example.org'] })
+    await settle()
+    expect(google.sent).toHaveLength(2)
+    const held = (await log('queued'))[0]
+    expect(held).toMatchObject({ senderKey: 'bulk', attempts: 0, heldUntil: tomorrow, error: null })
+    expect(await line(t, 'bulk')).toMatchObject({ dailyCap: 2, sender: { heldUntil: tomorrow, heldReason: expect.stringContaining('daily cap of 2'), sentToday: 2 } })
+    // The transactional line on the same account isn't held: the difference is its own.
+    await t.mutation(api.app.offer, { to: 'ana@example.org' })
+    await settle()
+    expect(google.sent).toHaveLength(3)
+    expect((await line(t, 'welcome')).sender).toMatchObject({ heldUntil: null, sentToday: 3 })
+    expect(await outcomes()).toEqual([expect.objectContaining({ ok: true })])
+    await later(11 * HOUR)
+    expect(google.sent).toHaveLength(3)
+    await later(1 * HOUR)
+    expect(google.sent).toHaveLength(4)
+    expect(await t.query(api.app.batchCounts, { batch: 'news' })).toMatchObject({ total: 3, sent: 3, queued: 0 })
+    expect((await line(t, 'bulk')).sender).toMatchObject({ heldUntil: null, sentToday: 1 })
+  })
+
+  test('a line whose account already reached its cap holds at once', async () => {
+    const { t, connect, settle, log } = await setup()
+    await connect('welcome', 'c1')
+    await connect('bulk', 'c2')
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await t.mutation(api.app.offer, { to: 'b@example.org' })
+    await settle()
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['c@example.org'] })
+    await settle()
+    expect(google.sent).toHaveLength(2)
+    expect((await log('queued'))[0]).toMatchObject({ senderKey: 'bulk', heldUntil: tomorrow })
+  })
+
+  test('Gmail’s daily limit holds the line until the next day instead of failing; no attempt is counted', async () => {
+    const { t, connect, settle, later, log, outcomes } = await setup()
+    await connect()
+    google.refuse(() => Response.json({ error: { message: 'Daily user sending limit exceeded.', errors: [{ reason: 'dailyLimitExceeded' }] } }, { status: 429 }))
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await t.mutation(api.app.offer, { to: 'b@example.org' })
+    await settle()
+    expect(await log('queued')).toEqual([expect.objectContaining({ attempts: 0, heldUntil: tomorrow }), expect.objectContaining({ attempts: 0, heldUntil: tomorrow })])
+    expect((await line(t, 'welcome')).sender).toMatchObject({ heldUntil: tomorrow, heldReason: expect.stringContaining('Daily user sending limit'), lastError: null })
+    expect(await outcomes()).toEqual([])
+    google.refuse()
+    await later(11 * HOUR)
+    expect(google.sent).toHaveLength(0)
+    await later(1 * HOUR)
+    expect((await log('sent')).map((m) => m.attempts)).toEqual([1, 1])
+  })
+
+  test('a rate limit waits until the time Gmail gives', async () => {
+    const { t, connect, settle, later, log } = await setup()
+    await connect()
+    google.refuse(() => Response.json({ error: { message: 'User-rate limit exceeded.  Retry after 2030-01-01T12:30:00.000Z', errors: [{ reason: 'rateLimitExceeded' }] } }, { status: 429 }))
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await settle()
+    expect((await log('queued'))[0]).toMatchObject({ attempts: 0, heldUntil: Date.parse('2030-01-01T12:30:00Z') })
+    google.refuse()
+    await later(30 * MINUTE)
+    expect((await log('sent'))[0]).toMatchObject({ attempts: 1 })
+  })
+})
+
 describe('queueing and the drain', () => {
   test('one-click unsubscribe links go out as headers, and stay on a resend; a bad link is refused', async () => {
     const { t, connect, settle, log } = await setup()

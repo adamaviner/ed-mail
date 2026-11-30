@@ -9,7 +9,8 @@ import { createFunctionHandle, httpActionGeneric, internalActionGeneric, type Fu
 import { ConvexError, v, type Infer } from 'convex/values'
 import type { FunctionArgs, FunctionReturnType, Scheduler } from 'convex/server'
 import type { ComponentApi } from '../component/_generated/component.js'
-import { type BuiltInKind, type MailConfig, textProblem } from '../core/config.js'
+import { type BuiltInKind, type MailConfig, type SenderSpec, textProblem } from '../core/config.js'
+import { nextUtcDay } from '../core/quota.js'
 import { emailShell, htmlToText } from '../core/emailHtml.js'
 import { GMAIL_SEND_SCOPE, GoogleError, type GoogleClient, accessToken, authUrl, exchangeCode, gmailSend, revoke } from '../core/google.js'
 import { type ListUnsubscribe, type MimeAttachment, buildMime, listUnsubscribeProblem } from '../core/mime.js'
@@ -118,6 +119,12 @@ export interface BatchCounts {
 }
 
 type Queued = { id: string; drain: { leaseId: string; at: number } | null; settled: { error: string; onSettled: { handle: string; context?: unknown } | null } | null }
+
+/** How long a line waits after Gmail's rate limit (not the daily one) when Google didn't say. */
+const RATE_LIMIT_WAIT_MS = 15 * 60_000
+
+/** When a line Gmail refused for a sending limit may try again: when Google said, else the next UTC day for the daily limit, else a while. */
+const quotaWait = (quota: NonNullable<GoogleError['quota']>, now: number) => quota.retryAt ?? (quota.daily ? nextUtcDay(now) : now + RATE_LIMIT_WAIT_MS)
 
 /** A drain stops and schedules itself again after this long, well inside an action's time limit. */
 const DRAIN_BUDGET_MS = 5 * 60_000
@@ -539,10 +546,14 @@ export class Mail<C extends MailConfig> {
     let token: string | null = null
     let cleared = false
     let sentOne = false
+    let held = false
+    const dailyCap = this.dailyCap(senderKey)
 
-    while (Date.now() - started < DRAIN_BUDGET_MS) {
-      const claim = await ctx.runMutation(this.component.drain.claim, { senderKey, senderTitle: title, leaseId, batch: this.options.batch ?? 20, now: Date.now() })
+    while (!held && Date.now() - started < DRAIN_BUDGET_MS) {
+      const claim = await ctx.runMutation(this.component.drain.claim, { senderKey, senderTitle: title, leaseId, batch: this.options.batch ?? 20, dailyCap, now: Date.now() })
       if (claim.state === 'notMine') return
+      // Held by its daily cap or Gmail's limit: release reschedules this drain for when it is let go.
+      if (claim.state === 'held') break
       if (claim.state === 'notConnected') {
         await this.callSettled(ctx, claim.settled)
         return
@@ -572,9 +583,13 @@ export class Mail<C extends MailConfig> {
         if (sentOne && pause) await sleep(pause)
         // Renews the lease right before the send; a drain that ran past its lease stops here instead of
         // sending what the drain that took over now owns.
-        const go = await ctx.runMutation(this.component.drain.begin, { id: m.id, senderKey, leaseId, now: Date.now() })
+        const go = await ctx.runMutation(this.component.drain.begin, { id: m.id, senderKey, leaseId, dailyCap, now: Date.now() })
         if (go === 'lost') return
         if (go === 'skip') continue
+        if (go === 'held') {
+          held = true
+          break
+        }
         try {
           creds ??= await ctx.runQuery(this.component.senders.credentials, { key: senderKey })
           if (!creds) throw new Error(`No Google account is connected for ${title}.`)
@@ -596,6 +611,12 @@ export class Mail<C extends MailConfig> {
           await this.settle(ctx, m.id, undefined, attached.warning)
         } catch (err) {
           const problem = this.problem(err, senderKey)
+          if (err instanceof GoogleError && err.quota) {
+            // The account sent too much: not this email's fault, so it waits (no attempt counted) instead of failing.
+            await ctx.runMutation(this.component.quota.hold, { senderKey, leaseId, until: quotaWait(err.quota, Date.now()), reason: problem, now: Date.now() })
+            held = true
+            break
+          }
           if (err instanceof GoogleError && err.auth) {
             // Retrying can't help until someone signs in again: everything queued for this sender fails now.
             await this.callSettled(ctx, await ctx.runMutation(this.component.drain.failSender, { senderKey, error: problem, now: Date.now() }))
@@ -609,6 +630,11 @@ export class Mail<C extends MailConfig> {
     }
     const next = await ctx.runMutation(this.component.drain.release, { senderKey, leaseId, now: Date.now() })
     if (next !== null) await ctx.scheduler.runAt(next, this.options.worker.drain, { senderKey, leaseId })
+  }
+
+  /** The line's daily cap, from the config. */
+  private dailyCap(senderKey: string): number | undefined {
+    return (this.config.senders as Record<string, SenderSpec>)[senderKey]?.dailyCap
   }
 
   /** Records one attempt; calls onSettled when that was the last word. */

@@ -72,11 +72,16 @@ function SenderRow<C extends MailConfig>({ api, auth, config, line, googleReady 
             <p className="text-sm text-muted-foreground">Nothing is sent from here yet.</p>
           )}
           {sender ? (
-            <p className="mt-1 text-sm">
-              Sends as <span className="font-medium">{sender.fromEmail ?? sender.account}</span>
-              {sender.fromEmail && <span className="text-muted-foreground"> (signed in as {sender.account})</span>}
-              {sender.connectedBy && <span className="text-muted-foreground"> · connected by {sender.connectedBy}</span>}
-            </p>
+            <>
+              <p className="mt-1 text-sm">
+                Sends as <span className="font-medium">{sender.fromEmail ?? sender.account}</span>
+                {sender.fromEmail && <span className="text-muted-foreground"> (signed in as {sender.account})</span>}
+                {sender.connectedBy && <span className="text-muted-foreground"> · connected by {sender.connectedBy}</span>}
+              </p>
+              <p className="text-sm text-muted-foreground">
+                {sender.account} sent {sender.sentToday} today (UTC, all its lines){line.dailyCap !== null && `; this line waits once it reaches ${line.dailyCap}`}.
+              </p>
+            </>
           ) : (
             <p className="mt-1 text-sm text-muted-foreground">{sends.length ? 'Not connected: none of this is sent.' : 'Not connected.'}</p>
           )}
@@ -124,6 +129,11 @@ function SenderRow<C extends MailConfig>({ api, auth, config, line, googleReady 
       {done && <p className="text-sm text-primary">{done}</p>}
       <ErrorNote error={saver.error} />
       {sender?.lastError && <ErrorNote error={`Last failure (${dateTime(sender.lastErrorAt ?? 0)}): ${sender.lastError}`} />}
+      {sender?.heldUntil && (
+        <p className="text-sm text-amber-700 dark:text-amber-400">
+          Held until {dateTime(sender.heldUntil)}: its emails wait, and go out then. {sender.heldReason}
+        </p>
+      )}
       {sender && <SenderOptions key={`${sender.account}:${sender.fromEmail}:${sender.fromName}:${sender.replyTo}`} api={api} auth={auth} config={config} senderKey={line.key} sender={sender} />}
     </li>
   )

@@ -41,7 +41,12 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
         return {
           googleReady: mail.options.google() !== null,
           redirectUri: mail.redirectUri(),
-          senders: Object.entries(mail.config.senders as Record<string, { title: string }>).map(([key, s]) => ({ key, title: s.title, sender: rows.find((r) => r.key === key) ?? null })),
+          senders: Object.entries(mail.config.senders as Record<string, { title: string; dailyCap?: number }>).map(([key, s]) => ({
+            key,
+            title: s.title,
+            dailyCap: s.dailyCap ?? null,
+            sender: rows.find((r) => r.key === key) ?? null,
+          })),
         }
       },
     }),
