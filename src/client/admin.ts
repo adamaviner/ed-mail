@@ -41,7 +41,12 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
         return {
           googleReady: mail.options.google() !== null,
           redirectUri: mail.redirectUri(),
-          senders: Object.entries(mail.config.senders as Record<string, { title: string }>).map(([key, s]) => ({ key, title: s.title, sender: rows.find((r) => r.key === key) ?? null })),
+          senders: Object.entries(mail.config.senders as Record<string, { title: string; dailyCap?: number }>).map(([key, s]) => ({
+            key,
+            title: s.title,
+            dailyCap: s.dailyCap ?? null,
+            sender: rows.find((r) => r.key === key) ?? null,
+          })),
         }
       },
     }),
@@ -51,6 +56,15 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
       handler: async (ctx, a) => {
         const who = await o.requireAdmin(ctx, a.auth)
         return await mail.startConnect(ctx, a.senderKey, who.name)
+      },
+    }),
+
+    /** Connects a line to the account another line is signed in to, without signing in again. */
+    shareConnection: mutationGeneric({
+      args: { auth, senderKey: v.string(), fromKey: v.string() },
+      handler: async (ctx, a) => {
+        const who = await o.requireAdmin(ctx, a.auth)
+        return await mail.shareConnection(ctx, a.senderKey as never, a.fromKey as never, who.name)
       },
     }),
 
@@ -103,7 +117,15 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
 
     /** The log, newest first, without bodies (staff may see it). */
     messages: queryGeneric({
-      args: { auth, paginationOpts: paginationOptsValidator, status: v.optional(status), senderKey: v.optional(v.string()), kind: v.optional(v.string()), scope: v.optional(v.string()) },
+      args: {
+        auth,
+        paginationOpts: paginationOptsValidator,
+        status: v.optional(status),
+        senderKey: v.optional(v.string()),
+        kind: v.optional(v.string()),
+        scope: v.optional(v.string()),
+        batch: v.optional(v.string()),
+      },
       handler: async (ctx, { auth, ...args }) => {
         await o.requireStaff(ctx, auth)
         return await ctx.runQuery(c.messages.list, args)

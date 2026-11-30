@@ -8,6 +8,14 @@ import { type Letter, missingPlaceholders, placeholdersIn, unknownPlaceholders }
 export interface SenderSpec {
   /** What the sender line is called in Admin, e.g. "Emails to registrants". */
   title: string
+  /**
+   * Holds this line's queued email, until the next UTC day, once its Google account has sent this
+   * many today. Every line on the same account is counted, since Google's limit is the account's:
+   * give a bulk line a lower cap than the line for transactional email on the same account, and the
+   * difference stays for the transactional email. Google allows about 2000 a day for Workspace and
+   * 500 for a personal account (GMAIL_DAILY_LIMITS). None: no cap (Google's refusal still holds it).
+   */
+  dailyCap?: number
 }
 
 export interface PlaceholderSpec {
@@ -66,6 +74,9 @@ export function defineMailConfig<S extends string, K extends string>(input: { se
   const senderKeys = Object.keys(input.senders) as S[]
   if (!senderKeys.length) throw new Error('The mail config needs at least one sender.')
   const digestSender = input.digestSender ?? senderKeys[0]
+  for (const [key, s] of Object.entries(input.senders) as [string, SenderSpec][]) {
+    if (s.dailyCap !== undefined && !(Number.isInteger(s.dailyCap) && s.dailyCap > 0)) throw new Error(`The sender ${key} needs a daily cap that is a positive whole number.`)
+  }
   for (const [key, kind] of Object.entries(input.kinds) as [string, KindSpec<S>][]) {
     if ((BUILT_IN_KINDS as readonly string[]).includes(key)) throw new Error(`The mail kind ${key} is the library's own.`)
     if (!(kind.sender in input.senders)) throw new Error(`The mail kind ${key} names an unknown sender, ${kind.sender}.`)

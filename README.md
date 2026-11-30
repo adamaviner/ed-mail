@@ -86,12 +86,68 @@ example/src    its Admin → Email page, typechecked only
   the final outcome**, never between retries. A sign-in Google stopped accepting fails everything
   queued for that sender at once, and the sender line shows why. A file that can't be fetched fails
   that email only.
+- **Daily caps and Gmail's limits.** `dailyCap` on a sender line (in `defineMailConfig`) holds the
+  line once its Google account has sent that many emails that UTC day, counting every line on the
+  account (Google's limit is the account's), until the next UTC midnight. Held email stays queued:
+  it isn't failed, the wait isn't an attempt, and the drain is scheduled for when the line is let
+  go. Gmail refusing for a sending limit (429, or 403 with `dailyLimitExceeded`,
+  `rateLimitExceeded`, "limit exceeded"...) holds the line the same way: until the time Google
+  gives, else the next UTC day for the daily limit, else 15 minutes. Admin's Senders tab shows
+  each account's count today and "Held until ...", and the log marks each waiting email.
+  `GMAIL_DAILY_LIMITS` (`@earthdance/mail/core`) has Google's numbers (Workspace 2000, personal
+  500); Google counts a rolling 24 hours, so set a cap a little under them.
+- **A separate line for bulk email.** Give blasts their own sender line, on the same Google account
+  as the transactional one if need be (Senders → "Use <account>", or `mail.shareConnection`,
+  copies another line's sign-in without signing in again). Each line has its own queue and drain,
+  so a blast's backlog can't hold up a receipt; with a lower `dailyCap` on the bulk line than on
+  the transactional one, the difference of the account's daily allowance stays for transactional
+  email.
 - `guard` is asked before each attempt whether the email is still wanted (e.g. the offer wasn't
   withdrawn); if not, the email is cancelled quietly. `chain`: queueing an email with the same chain
   cancels an older one still queued, so pressing Resend during retries sends once.
 - With no account connected for the sender, the email is logged as failed at once and `onSettled`
   hears in the same transaction. "Retry failed emails" (admin) queues a sender's last week of
   failures again.
+- `listUnsubscribe: { url, mailto? }` on a message sends the `List-Unsubscribe` and
+  `List-Unsubscribe-Post: List-Unsubscribe=One-Click` headers Gmail and Yahoo require of bulk
+  senders. `url` is https, unique to the recipient, and must unsubscribe them on a POST without
+  asking more. The links are checked when queued (no line breaks, commas or angle brackets), so
+  they can't add headers of their own; there is no general headers field for the same reason.
+- **Batches** (an email blast): `mail.enqueueMany(ctx, batch, messages)` queues up to 500 emails
+  under one batch key in the caller's transaction, and `mail.batchCounts(ctx, batch)` reads
+  `{ total, queued, sent, failed, cancelled, cancelledAt }`. Each message counts once, in the
+  bucket of its current status: a retry or "Retry failed" moves it back to queued and on to its
+  new outcome, and a resend moves its count to the copy (the original can then be neither resent
+  nor retried again). A message to the same recipients as one already in the batch is skipped, so
+  queueing a page twice is harmless. A message the library refuses (not an address) comes back
+  `refused` and is counted failed, without failing the page. `mail.cancelBatch(ctx, batch)`
+  cancels what's still queued, 500 a call (`more`: call again), and makes later `enqueueMany`
+  calls for it return `cancelled: true`; an email already being sent goes out.
+- **How much one call may queue.** A Convex mutation may write 16,000 documents and 16 MiB. Each
+  queued email writes two (the message and its body) and reads at most two, so 500 a call is well
+  inside the document limit; keep a call's bodies under about 8 MiB too (500 × 16 KB). A larger
+  batch is queued a page per mutation, each scheduling the next with the rest:
+
+  ```ts
+  export const queueBlast = internalMutation({
+    args: { blastId: v.id('blasts'), to: v.array(v.string()) },
+    handler: async (ctx, { blastId, to }) => {
+      const blast = (await ctx.db.get(blastId))!
+      const page = await Promise.all(
+        to.slice(0, 200).map(async (address) => ({
+          kind: 'blast.message' as const,
+          to: address,
+          subject: blast.subject,
+          text: blast.body,
+          listUnsubscribe: { url: await unsubscribeUrl(address) },
+        })),
+      )
+      const { cancelled } = await mail.enqueueMany(ctx, `blast:${blastId}`, page)
+      if (!cancelled && to.length > 200) await ctx.scheduler.runAfter(0, internal.blasts.queueBlast, { blastId, to: to.slice(200) })
+    },
+  })
+  ```
+
 - `mail.sendNow(ctx, message)` from an action: one attempt, logged, the result returned. For test
   sends and emails with file bytes (the bytes aren't stored, so those can't be resent from the log).
 - The daily digest (`digest` in the worker; the app's cron calls it) emails the failures nobody was
@@ -197,21 +253,24 @@ OAuth client id and secret, or null), `encryptionSecret`, `siteUrl`, `callbackPa
 (where Google's callback sends the admin), `worker` (the app's `internal.mailWorker`), named
 `attachments` resolvers, `logUrl` (linked from the digest).
 
-| Method                                                          | From             | Does                                                                                                                                                                                                                                                            |
-| --------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enqueue(ctx, message)`                                         | mutation         | Queues an email (logged, sent by the drain, retried); returns its id. `message`: `kind`, `to`, `cc`, `replyTo`, `subject`, `html` and/or `text`, `ref`, `scope`, `chain`, `attachments` (names), `onSettled`, `guard`, `by`, `sender` (to override the kind's). |
-| `sendNow(ctx, message)`                                         | action           | One attempt, logged, result returned (with a `warning` when a named file was left off); may carry `files` (bytes, not stored).                                                                                                                                  |
-| `cancelChain(ctx, chain)`                                       | mutation         | Cancels what's still queued in a chain.                                                                                                                                                                                                                         |
-| `statusFor(ctx, ref, kind?)`                                    | query            | The latest email for a thing, for a badge.                                                                                                                                                                                                                      |
-| `ready(ctx, sender)` / `noticeAddress(ctx, sender)`             | query            | Whether a line can send / its account's address (never the token).                                                                                                                                                                                              |
-| `text(ctx, kind)` / `saveText` / `resetText`                    | query / mutation | An editable kind's wording: saved, or built-in. Saving runs `safeHtml` and the kind's checks.                                                                                                                                                                   |
-| `settings` / `updateSettings`                                   | query / mutation | Retention days, digest address, retry minutes.                                                                                                                                                                                                                  |
-| `retryFailed(ctx, sender)` / `resend(ctx, id)`                  | mutation         | Queue a line's last week of failures again / send a stored copy again.                                                                                                                                                                                          |
-| `cleanup(ctx)`                                                  | mutation         | Deletes past retention, a batch at a time (`more`).                                                                                                                                                                                                             |
-| `digest(ctx)`                                                   | action           | Sends the failure report, if an address is set and something failed.                                                                                                                                                                                            |
-| `worker()`                                                      | –                | `{ drain, revoke, digest }` internal actions to export from `convex/mailWorker.ts`.                                                                                                                                                                             |
-| `adminApi({ requireAdmin, requireStaff, keepGrant })`           | –                | The public functions the React package calls, behind the app's own checks.                                                                                                                                                                                      |
-| `startConnect` / `handleOAuthCallback` / `registerRoutes(http)` | –                | Google sign-in for a line.                                                                                                                                                                                                                                      |
+| Method                                                          | From             | Does                                                                                                                                                                                                                                                                               |
+| --------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enqueue(ctx, message)`                                         | mutation         | Queues an email (logged, sent by the drain, retried); returns its id. `message`: `kind`, `to`, `cc`, `replyTo`, `subject`, `html` and/or `text`, `ref`, `scope`, `chain`, `attachments` (names), `listUnsubscribe`, `onSettled`, `guard`, `by`, `sender` (to override the kind's). |
+| `sendNow(ctx, message)`                                         | action           | One attempt, logged, result returned (with a `warning` when a named file was left off); may carry `files` (bytes, not stored).                                                                                                                                                     |
+| `enqueueMany(ctx, batch, messages)`                             | mutation         | Queues up to 500 emails in a batch; per message `{ id, status: 'queued' \| 'failed' }`, `skipped` (recipients already in the batch) or `refused` (with `error`); `cancelled` once the batch is.                                                                                    |
+| `batchCounts(ctx, batch)` / `cancelBatch(ctx, batch)`           | query / mutation | A batch's counts / cancels its queued emails, 500 a call (`more`).                                                                                                                                                                                                                 |
+| `cancelChain(ctx, chain)`                                       | mutation         | Cancels what's still queued in a chain.                                                                                                                                                                                                                                            |
+| `statusFor(ctx, ref, kind?)`                                    | query            | The latest email for a thing, for a badge.                                                                                                                                                                                                                                         |
+| `ready(ctx, sender)` / `noticeAddress(ctx, sender)`             | query            | Whether a line can send / its account's address (never the token).                                                                                                                                                                                                                 |
+| `text(ctx, kind)` / `saveText` / `resetText`                    | query / mutation | An editable kind's wording: saved, or built-in. Saving runs `safeHtml` and the kind's checks.                                                                                                                                                                                      |
+| `settings` / `updateSettings`                                   | query / mutation | Retention days, digest address, retry minutes.                                                                                                                                                                                                                                     |
+| `retryFailed(ctx, sender)` / `resend(ctx, id)`                  | mutation         | Queue a line's last week of failures again / send a stored copy again.                                                                                                                                                                                                             |
+| `cleanup(ctx)`                                                  | mutation         | Deletes past retention, a batch at a time (`more`).                                                                                                                                                                                                                                |
+| `digest(ctx)`                                                   | action           | Sends the failure report, if an address is set and something failed.                                                                                                                                                                                                               |
+| `worker()`                                                      | –                | `{ drain, revoke, digest }` internal actions to export from `convex/mailWorker.ts`.                                                                                                                                                                                                |
+| `adminApi({ requireAdmin, requireStaff, keepGrant })`           | –                | The public functions the React package calls, behind the app's own checks.                                                                                                                                                                                                         |
+| `shareConnection(ctx, sender, fromSender)`                      | mutation         | Connects a line to the Google account another line is signed in to (adminApi: `shareConnection`).                                                                                                                                                                                  |
+| `startConnect` / `handleOAuthCallback` / `registerRoutes(http)` | –                | Google sign-in for a line.                                                                                                                                                                                                                                                         |
 
 Also: `settledArgs` / `guardArgs` (validators for the app's `onSettled` mutation and `guard`
 query) and `fetchAttachment(url, name, { pdf })`: Google Drive share links are fetched as downloads
@@ -245,9 +304,9 @@ take, plain-text emails work, and no router, Vite or WordPress is needed. Adopti
   `sendNow` and the per-line drain, which also paces bulk sends;
 - `convex/gmailConnect.ts` and `src/lib/gmail.ts` (Google sign-in and the Gmail calls) with the
   senders and `@earthdance/mail/core`;
-- later, the blast tables (`emailBlasts`, `emailBlastRecipients`, `emailBlastRuns.ts`,
-  `emailBlastsSend.ts`): a blast becomes "enqueue many with one `scope` (or a future `batch` id)
-  and read counts from the log".
+- the blast's recipient snapshot and its counting (`emailBlastRecipients`, the counting in
+  `emailBlastRuns.ts`): a blast becomes `enqueueMany` a page at a time with one `batch` key,
+  `batchCounts` for its numbers and `cancelBatch` to stop it.
 
 Its kinds and senders go in its own `defineMailConfig`; its Admin gets `MailAdminPage`.
 

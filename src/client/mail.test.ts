@@ -98,7 +98,181 @@ describe('senders', () => {
   })
 })
 
+describe('batches', () => {
+  const counts = (n: Record<string, unknown>) => ({ total: 0, queued: 0, sent: 0, failed: 0, cancelled: 0, cancelledAt: null, ...n })
+
+  test('enqueueMany queues a page, skips recipients already in the batch, refuses a bad address without failing the rest, and counts', async () => {
+    const { t, connect, settle } = await setup()
+    await connect()
+    const first = await t.mutation(api.app.blast, { batch: 'b1', to: ['a@example.org', 'b@example.org', 'not an address'] })
+    expect(first.results).toEqual([
+      { id: expect.any(String), status: 'queued' },
+      { id: expect.any(String), status: 'queued' },
+      { id: null, status: 'refused', error: expect.stringContaining('isn’t an email address') },
+    ])
+    const again = await t.mutation(api.app.blast, { batch: 'b1', to: ['B@example.org', 'c@example.org', 'c@example.org'] })
+    expect(again.results.map((r) => r.status)).toEqual(['skipped', 'queued', 'skipped'])
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 4, queued: 3, failed: 1 }))
+    await settle()
+    expect(google.sent.map((m) => m.to[0]).toSorted()).toEqual(['a@example.org', 'b@example.org', 'c@example.org'])
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 4, sent: 3, failed: 1 }))
+    expect(await t.query(api.app.batchCounts, { batch: 'none' })).toBeNull()
+  })
+
+  test('a message counts once through retries, a final failure, Retry failed and a resend', async () => {
+    const { t, connect, settle, later, log } = await setup()
+    const retriesRunOut = async () => {
+      await settle()
+      for (const wait of [1, 5, 25]) await later(wait * MINUTE)
+    }
+    await connect()
+    google.refuse((m) => (m.to[0] === 'b@example.org' ? gmailUnavailable() : undefined))
+    await t.mutation(api.app.blast, { batch: 'b1', to: ['a@example.org', 'b@example.org'] })
+    await settle()
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 1, queued: 1 }))
+    await retriesRunOut()
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 1, failed: 1 }))
+    await t.mutation(api.mailAdmin.retryFailed, { auth: ADMIN, senderKey: 'welcome' })
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 1, queued: 1 }))
+    await retriesRunOut()
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 1, failed: 1 }))
+    google.refuse()
+    const failed = (await log('failed'))[0]
+    await t.mutation(api.mailAdmin.resend, { auth: ADMIN, id: failed.id })
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 1, queued: 1 }))
+    await settle()
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, sent: 2 }))
+    // The original stays failed in the log, but it was sent again: neither resent nor retried a second time.
+    await expect(t.mutation(api.mailAdmin.resend, { auth: ADMIN, id: failed.id })).rejects.toThrow(/newer copy/)
+    expect(await t.mutation(api.mailAdmin.retryFailed, { auth: ADMIN, senderKey: 'welcome' })).toBe(0)
+    const listed = await t.query(api.mailAdmin.messages, { auth: STAFF, paginationOpts: { numItems: 10, cursor: null }, batch: 'b1' })
+    expect(listed.page).toHaveLength(3)
+  })
+
+  test('cancelling a batch cancels what is still queued, and nothing more is queued for it', async () => {
+    const { t, connect, settle, outcomes } = await setup()
+    await connect()
+    await t.mutation(api.app.blast, { batch: 'b1', to: ['a@example.org', 'b@example.org'] })
+    expect(await t.mutation(api.app.cancelBatch, { batch: 'b1' })).toEqual({ cancelled: 2, more: false })
+    expect(await t.mutation(api.app.blast, { batch: 'b1', to: ['c@example.org'] })).toEqual({ cancelled: true, results: [{ id: null, status: 'skipped' }] })
+    await settle()
+    expect(google.sent).toEqual([])
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 2, cancelled: 2, cancelledAt: expect.any(Number) }))
+    expect(await outcomes()).toEqual([])
+  })
+
+  test('with no sender connected the batch is counted failed at once; more than 500 a call is refused', async () => {
+    const { t } = await setup()
+    await t.mutation(api.app.blast, { batch: 'b1', to: ['a@example.org'] })
+    expect(await t.query(api.app.batchCounts, { batch: 'b1' })).toEqual(counts({ total: 1, failed: 1 }))
+    await expect(t.mutation(api.app.blast, { batch: 'b2', to: Array.from({ length: 501 }, (_, i) => `p${i}@example.org`) })).rejects.toThrow(/at most 500/)
+  })
+})
+
+describe('sharing an account between lines', () => {
+  test('a line can use the account another line signed in to; disconnecting it doesn’t revoke the shared grant', async () => {
+    const { t, connect, settle } = await setup()
+    await connect('welcome', 'c1')
+    await t.mutation(api.mailAdmin.updateSender, { auth: ADMIN, senderKey: 'welcome', fromEmail: '', fromName: 'Earthdance', replyTo: '' })
+    await expect(t.mutation(api.mailAdmin.shareConnection, { auth: STAFF, senderKey: 'bulk', fromKey: 'welcome' })).rejects.toThrow('Not allowed')
+    await expect(t.mutation(api.mailAdmin.shareConnection, { auth: ADMIN, senderKey: 'bulk', fromKey: 'accounts' })).rejects.toThrow(/isn’t connected/)
+    expect(await t.mutation(api.mailAdmin.shareConnection, { auth: ADMIN, senderKey: 'bulk', fromKey: 'welcome' })).toEqual({ account: 'welcome@example.org' })
+    const { senders } = await t.query(api.mailAdmin.senders, { auth: ADMIN })
+    expect(senders.find((s) => s.key === 'bulk')!.sender).toMatchObject({ account: 'welcome@example.org', fromName: 'Earthdance', connectedBy: 'Admin' })
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['a@example.org'] })
+    await settle()
+    expect(google.sent[0]).toMatchObject({ from: '"Earthdance" <welcome@example.org>', to: ['a@example.org'] })
+    await t.mutation(api.mailAdmin.disconnect, { auth: ADMIN, senderKey: 'bulk' })
+    await settle()
+    expect(google.revoked).toEqual([])
+  })
+})
+
+describe('daily caps and Gmail’s limits', () => {
+  const HOUR = 60 * MINUTE
+  const tomorrow = Date.parse('2030-01-02T00:00:00Z')
+  const line = async (t: Awaited<ReturnType<typeof setup>>['t'], key: string) => (await t.query(api.mailAdmin.senders, { auth: ADMIN })).senders.find((s) => s.key === key)!
+
+  test('a line holds its email at its daily cap, counting every line on the account, and sends the rest the next day', async () => {
+    const { t, connect, settle, later, log, outcomes } = await setup()
+    await connect('welcome', 'c1')
+    await connect('bulk', 'c2') // the same Google account, so they share its count
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['a@example.org', 'b@example.org', 'c@example.org'] })
+    await settle()
+    expect(google.sent).toHaveLength(2)
+    const held = (await log('queued'))[0]
+    expect(held).toMatchObject({ senderKey: 'bulk', attempts: 0, heldUntil: tomorrow, error: null })
+    expect(await line(t, 'bulk')).toMatchObject({ dailyCap: 2, sender: { heldUntil: tomorrow, heldReason: expect.stringContaining('daily cap of 2'), sentToday: 2 } })
+    // The transactional line on the same account isn't held: the difference is its own.
+    await t.mutation(api.app.offer, { to: 'ana@example.org' })
+    await settle()
+    expect(google.sent).toHaveLength(3)
+    expect((await line(t, 'welcome')).sender).toMatchObject({ heldUntil: null, sentToday: 3 })
+    expect(await outcomes()).toEqual([expect.objectContaining({ ok: true })])
+    await later(11 * HOUR)
+    expect(google.sent).toHaveLength(3)
+    await later(1 * HOUR)
+    expect(google.sent).toHaveLength(4)
+    expect(await t.query(api.app.batchCounts, { batch: 'news' })).toMatchObject({ total: 3, sent: 3, queued: 0 })
+    expect((await line(t, 'bulk')).sender).toMatchObject({ heldUntil: null, sentToday: 1 })
+  })
+
+  test('a line whose account already reached its cap holds at once', async () => {
+    const { t, connect, settle, log } = await setup()
+    await connect('welcome', 'c1')
+    await connect('bulk', 'c2')
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await t.mutation(api.app.offer, { to: 'b@example.org' })
+    await settle()
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['c@example.org'] })
+    await settle()
+    expect(google.sent).toHaveLength(2)
+    expect((await log('queued'))[0]).toMatchObject({ senderKey: 'bulk', heldUntil: tomorrow })
+  })
+
+  test('Gmail’s daily limit holds the line until the next day instead of failing; no attempt is counted', async () => {
+    const { t, connect, settle, later, log, outcomes } = await setup()
+    await connect()
+    google.refuse(() => Response.json({ error: { message: 'Daily user sending limit exceeded.', errors: [{ reason: 'dailyLimitExceeded' }] } }, { status: 429 }))
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await t.mutation(api.app.offer, { to: 'b@example.org' })
+    await settle()
+    expect(await log('queued')).toEqual([expect.objectContaining({ attempts: 0, heldUntil: tomorrow }), expect.objectContaining({ attempts: 0, heldUntil: tomorrow })])
+    expect((await line(t, 'welcome')).sender).toMatchObject({ heldUntil: tomorrow, heldReason: expect.stringContaining('Daily user sending limit'), lastError: null })
+    expect(await outcomes()).toEqual([])
+    google.refuse()
+    await later(11 * HOUR)
+    expect(google.sent).toHaveLength(0)
+    await later(1 * HOUR)
+    expect((await log('sent')).map((m) => m.attempts)).toEqual([1, 1])
+  })
+
+  test('a rate limit waits until the time Gmail gives', async () => {
+    const { t, connect, settle, later, log } = await setup()
+    await connect()
+    google.refuse(() => Response.json({ error: { message: 'User-rate limit exceeded.  Retry after 2030-01-01T12:30:00.000Z', errors: [{ reason: 'rateLimitExceeded' }] } }, { status: 429 }))
+    await t.mutation(api.app.offer, { to: 'a@example.org' })
+    await settle()
+    expect((await log('queued'))[0]).toMatchObject({ attempts: 0, heldUntil: Date.parse('2030-01-01T12:30:00Z') })
+    google.refuse()
+    await later(30 * MINUTE)
+    expect((await log('sent'))[0]).toMatchObject({ attempts: 1 })
+  })
+})
+
 describe('queueing and the drain', () => {
+  test('one-click unsubscribe links go out as headers, and stay on a resend; a bad link is refused', async () => {
+    const { t, connect, settle, log } = await setup()
+    await connect()
+    const id = await t.mutation(api.app.offer, { to: 'ana@example.org', unsubscribe: 'https://app.example.org/unsubscribe?t=abc' })
+    await settle()
+    expect(google.sent[0]).toMatchObject({ listUnsubscribe: '<https://app.example.org/unsubscribe?t=abc>, <mailto:unsubscribe@example.org>', listUnsubscribePost: 'List-Unsubscribe=One-Click' })
+    expect((await log())[0].listUnsubscribe).toEqual({ url: 'https://app.example.org/unsubscribe?t=abc', mailto: 'unsubscribe@example.org' })
+    const copy = await t.run(async (ctx) => await ctx.runMutation(app.components.mail.messages.resend, { id, senderTitle: 'Emails to registrants', now: Date.now() }))
+    expect((await log()).find((m) => m.id === copy.id)!.listUnsubscribe).toEqual({ url: 'https://app.example.org/unsubscribe?t=abc', mailto: 'unsubscribe@example.org' })
+    await expect(t.mutation(api.app.offer, { to: 'ana@example.org', unsubscribe: 'https://x.org/a\r\nBcc: b@c.d' })).rejects.toThrow(/https address/)
+  })
+
   test('a queued email goes out once, is logged with its body, and onSettled hears once', async () => {
     const { t, connect, settle, log, outcomes } = await setup()
     await connect()

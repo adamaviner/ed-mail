@@ -9,10 +9,11 @@ import { createFunctionHandle, httpActionGeneric, internalActionGeneric, type Fu
 import { ConvexError, v, type Infer } from 'convex/values'
 import type { FunctionArgs, FunctionReturnType, Scheduler } from 'convex/server'
 import type { ComponentApi } from '../component/_generated/component.js'
-import { type BuiltInKind, type MailConfig, textProblem } from '../core/config.js'
+import { type BuiltInKind, type MailConfig, type SenderSpec, textProblem } from '../core/config.js'
+import { nextUtcDay } from '../core/quota.js'
 import { emailShell, htmlToText } from '../core/emailHtml.js'
 import { GMAIL_SEND_SCOPE, GoogleError, type GoogleClient, accessToken, authUrl, exchangeCode, gmailSend, revoke } from '../core/google.js'
-import { type MimeAttachment, buildMime } from '../core/mime.js'
+import { type ListUnsubscribe, type MimeAttachment, buildMime, listUnsubscribeProblem } from '../core/mime.js'
 import { safeHtml } from '../core/safeHtml.js'
 import { escapeHtml, isEmail, textToHtml } from '../core/text.js'
 import { decryptToken, encryptToken } from '../core/tokenCrypt.js'
@@ -60,6 +61,12 @@ export interface OutgoingMessage<C extends MailConfig> {
   chain?: string
   /** Named files (MailOptions.attachments), fetched when sending. */
   attachments?: string[]
+  /**
+   * One-click unsubscribe for bulk email (Gmail and Yahoo require it of bulk senders): sent as the
+   * List-Unsubscribe and List-Unsubscribe-Post headers. `url` is https and unique to the recipient,
+   * and must unsubscribe them on a POST without asking anything more.
+   */
+  listUnsubscribe?: ListUnsubscribe
   /** Called once with the final outcome: sent, or failed after the retries. */
   onSettled?: { fn: SettledRef; context?: unknown }
   /** Asked before each attempt whether the email is still wanted; if not, it is cancelled quietly. */
@@ -97,7 +104,27 @@ export interface MailOptions<C extends MailConfig> {
   batch?: number
 }
 
+/** What enqueueMany did with each message, in order. */
+export type EnqueueManyResult = { id: string; status: 'queued' | 'failed' } | { id: null; status: 'skipped' } | { id: null; status: 'refused'; error: string }
+
+/** A batch's messages by outcome; `queued` includes those being sent. Each message counts once, however often it is retried or resent. */
+export interface BatchCounts {
+  total: number
+  queued: number
+  sent: number
+  failed: number
+  cancelled: number
+  /** When cancelBatch was called, or null. */
+  cancelledAt: number | null
+}
+
 type Queued = { id: string; drain: { leaseId: string; at: number } | null; settled: { error: string; onSettled: { handle: string; context?: unknown } | null } | null }
+
+/** How long a line waits after Gmail's rate limit (not the daily one) when Google didn't say. */
+const RATE_LIMIT_WAIT_MS = 15 * 60_000
+
+/** When a line Gmail refused for a sending limit may try again: when Google said, else the next UTC day for the daily limit, else a while. */
+const quotaWait = (quota: NonNullable<GoogleError['quota']>, now: number) => quota.retryAt ?? (quota.daily ? nextUtcDay(now) : now + RATE_LIMIT_WAIT_MS)
 
 /** A drain stops and schedules itself again after this long, well inside an action's time limit. */
 const DRAIN_BUDGET_MS = 5 * 60_000
@@ -107,6 +134,8 @@ const STATE_TTL_MS = 15 * 60_000
 const RETRY_WINDOW_MS = 7 * 24 * 60 * 60_000
 /** Largest file fetched to attach. */
 const MAX_FETCHED_BYTES = 15 * 1024 * 1024
+/** The most enqueueMany takes in one call (the component's MAX_ENQUEUE_MANY). */
+export const MAX_ENQUEUE_MANY = 500
 
 interface Credentials {
   key: string
@@ -249,6 +278,8 @@ export class Mail<C extends MailConfig> {
     for (const a of [...to, ...(cc ?? []), ...(msg.replyTo ? [msg.replyTo] : [])]) if (!isEmail(a)) throw new ConvexError(`“${a}” isn’t an email address.`)
     if (!to.length) throw new ConvexError('An email needs a recipient.')
     if (msg.html === undefined && msg.text === undefined) throw new ConvexError('An email needs a body.')
+    const unsubscribeProblem = msg.listUnsubscribe && listUnsubscribeProblem(msg.listUnsubscribe)
+    if (unsubscribeProblem) throw new ConvexError(unsubscribeProblem)
     // A text-only email gets the same frame as the rest; the plain text comes from the body, not the frame.
     const html = msg.html ?? emailShell(textToHtml(msg.text ?? ''))
     const text = msg.text ?? htmlToText(msg.html ?? '')
@@ -267,6 +298,7 @@ export class Mail<C extends MailConfig> {
       scope: msg.scope,
       chain: msg.chain,
       attachments: msg.attachments?.length ? msg.attachments : undefined,
+      listUnsubscribe: msg.listUnsubscribe,
       onSettled: msg.onSettled ? { handle: await createFunctionHandle(msg.onSettled.fn), context: msg.onSettled.context } : undefined,
       guard: msg.guard ? { handle: await createFunctionHandle(msg.guard.fn), context: msg.guard.context } : undefined,
       by: msg.by,
@@ -284,6 +316,40 @@ export class Mail<C extends MailConfig> {
     const res = await ctx.runMutation(this.component.messages.enqueue, row)
     await this.afterQueued(ctx, row.senderKey, res)
     return res.id
+  }
+
+  /**
+   * Queues many emails as one batch (an email blast), from a mutation, in the caller's transaction:
+   * at most 500 a call (Convex's per-transaction limits: see README), so a large batch is queued a
+   * page per mutation, each scheduling the next. A message to the same recipients as one already
+   * in the batch is skipped, so queueing a page again is harmless. A message the library refuses
+   * (not an address, say) is counted failed in the batch and returned as refused, without failing
+   * the rest. Once the batch is cancelled nothing more is queued and `cancelled` is true.
+   * `batchCounts` reads the outcome; `cancelBatch` stops what hasn't gone.
+   */
+  async enqueueMany(ctx: EnqueueCtx, batch: string, messages: OutgoingMessage<C>[]): Promise<{ cancelled: boolean; results: EnqueueManyResult[] }> {
+    if (messages.length > MAX_ENQUEUE_MANY) throw new Error(`enqueueMany takes at most ${MAX_ENQUEUE_MANY} emails a call; queue the rest in another mutation.`)
+    const prepared = await Promise.all(messages.map((m) => this.prepare(m).catch((err: unknown) => (err instanceof ConvexError ? { refused: errorText(err) } : Promise.reject(err)))))
+    const rows = prepared.flatMap((p) => ('refused' in p ? [] : [(({ now: _now, ...row }) => row)(p)]))
+    const res = await ctx.runMutation(this.component.messages.enqueueMany, { batch, messages: rows, refused: prepared.length - rows.length, now: Date.now() })
+    for (const d of res.drains) await ctx.scheduler.runAt(d.at, this.options.worker.drain, { senderKey: d.senderKey, leaseId: d.leaseId })
+    await this.callSettled(ctx, res.settled)
+    const queued = [...res.results]
+    const results = prepared.map((p): EnqueueManyResult => ('refused' in p ? { id: null, status: 'refused', error: p.refused } : queued.shift()!))
+    return { cancelled: res.cancelled, results }
+  }
+
+  /** A batch's counts, or null when nothing was queued in it. */
+  async batchCounts(ctx: RunQueryCtx, batch: string): Promise<BatchCounts | null> {
+    return await ctx.runQuery(this.component.batches.counts, { key: batch })
+  }
+
+  /**
+   * Cancels a batch: its queued emails are cancelled (onSettled isn't called, as with a chain) and
+   * enqueueMany takes no more for it. 500 a call: call again (or schedule it) while `more`.
+   */
+  async cancelBatch(ctx: RunMutationCtx, batch: string): Promise<{ cancelled: number; more: boolean }> {
+    return await ctx.runMutation(this.component.batches.cancel, { key: batch, now: Date.now() })
   }
 
   /** Schedules the drain a queued email needs, or reports an email that failed at once (no sender connected). */
@@ -419,7 +485,7 @@ export class Mail<C extends MailConfig> {
     return got.token
   }
 
-  private mime(creds: Credentials, m: { to: string[]; cc?: string[]; replyTo?: string; subject: string; html: string; text: string }, files: MimeAttachment[]) {
+  private mime(creds: Credentials, m: { to: string[]; cc?: string[]; replyTo?: string; subject: string; html: string; text: string; listUnsubscribe?: ListUnsubscribe }, files: MimeAttachment[]) {
     return buildMime({
       from: { email: creds.fromEmail ?? creds.account, name: creds.fromName },
       to: m.to,
@@ -429,6 +495,7 @@ export class Mail<C extends MailConfig> {
       html: m.html,
       text: m.text,
       attachments: files,
+      listUnsubscribe: m.listUnsubscribe,
     })
   }
 
@@ -479,10 +546,14 @@ export class Mail<C extends MailConfig> {
     let token: string | null = null
     let cleared = false
     let sentOne = false
+    let held = false
+    const dailyCap = this.dailyCap(senderKey)
 
-    while (Date.now() - started < DRAIN_BUDGET_MS) {
-      const claim = await ctx.runMutation(this.component.drain.claim, { senderKey, senderTitle: title, leaseId, batch: this.options.batch ?? 20, now: Date.now() })
+    while (!held && Date.now() - started < DRAIN_BUDGET_MS) {
+      const claim = await ctx.runMutation(this.component.drain.claim, { senderKey, senderTitle: title, leaseId, batch: this.options.batch ?? 20, dailyCap, now: Date.now() })
       if (claim.state === 'notMine') return
+      // Held by its daily cap or Gmail's limit: release reschedules this drain for when it is let go.
+      if (claim.state === 'held') break
       if (claim.state === 'notConnected') {
         await this.callSettled(ctx, claim.settled)
         return
@@ -512,13 +583,17 @@ export class Mail<C extends MailConfig> {
         if (sentOne && pause) await sleep(pause)
         // Renews the lease right before the send; a drain that ran past its lease stops here instead of
         // sending what the drain that took over now owns.
-        const go = await ctx.runMutation(this.component.drain.begin, { id: m.id, senderKey, leaseId, now: Date.now() })
+        const go = await ctx.runMutation(this.component.drain.begin, { id: m.id, senderKey, leaseId, dailyCap, now: Date.now() })
         if (go === 'lost') return
         if (go === 'skip') continue
+        if (go === 'held') {
+          held = true
+          break
+        }
         try {
           creds ??= await ctx.runQuery(this.component.senders.credentials, { key: senderKey })
           if (!creds) throw new Error(`No Google account is connected for ${title}.`)
-          const mime = this.mime(creds, { ...m, replyTo: m.replyTo ?? undefined, html, text }, attached.files)
+          const mime = this.mime(creds, { ...m, replyTo: m.replyTo ?? undefined, listUnsubscribe: m.listUnsubscribe ?? undefined, html, text }, attached.files)
           token ??= await this.token(ctx, creds)
           try {
             await gmailSend(token, mime)
@@ -536,6 +611,12 @@ export class Mail<C extends MailConfig> {
           await this.settle(ctx, m.id, undefined, attached.warning)
         } catch (err) {
           const problem = this.problem(err, senderKey)
+          if (err instanceof GoogleError && err.quota) {
+            // The account sent too much: not this email's fault, so it waits (no attempt counted) instead of failing.
+            await ctx.runMutation(this.component.quota.hold, { senderKey, leaseId, until: quotaWait(err.quota, Date.now()), reason: problem, now: Date.now() })
+            held = true
+            break
+          }
           if (err instanceof GoogleError && err.auth) {
             // Retrying can't help until someone signs in again: everything queued for this sender fails now.
             await this.callSettled(ctx, await ctx.runMutation(this.component.drain.failSender, { senderKey, error: problem, now: Date.now() }))
@@ -549,6 +630,11 @@ export class Mail<C extends MailConfig> {
     }
     const next = await ctx.runMutation(this.component.drain.release, { senderKey, leaseId, now: Date.now() })
     if (next !== null) await ctx.scheduler.runAt(next, this.options.worker.drain, { senderKey, leaseId })
+  }
+
+  /** The line's daily cap, from the config. */
+  private dailyCap(senderKey: string): number | undefined {
+    return (this.config.senders as Record<string, SenderSpec>)[senderKey]?.dailyCap
   }
 
   /** Records one attempt; calls onSettled when that was the last word. */
@@ -674,6 +760,12 @@ export class Mail<C extends MailConfig> {
     } catch (err) {
       return back({ senderKey: pending.senderKey, error: errorText(err) })
     }
+  }
+
+  /** Connects a line to the Google account another line is signed in to (see senders.shareConnection). */
+  async shareConnection(ctx: RunMutationCtx, senderKey: SenderOf<C>, fromKey: SenderOf<C>, by?: string): Promise<{ account: string }> {
+    if (!(senderKey in this.config.senders) || !(fromKey in this.config.senders)) throw new ConvexError('Unknown sender line.')
+    return await ctx.runMutation(this.component.senders.shareConnection, { key: senderKey, fromKey, by, now: Date.now() })
   }
 
   /** Adds the Google callback to the app's router, when nothing else of the app's uses the same path. */

@@ -97,6 +97,7 @@ export function MailLog<C extends MailConfig>({ api, auth, config, showBodies = 
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">{dateTime(m.sentAt ?? m.createdAt)}</td>
                   <td className="px-3 py-2">
                     <MailStatus status={m.status} title={m.status === 'queued' && m.attempts > 0 ? `Tried ${m.attempts} times; trying again soon.` : undefined} />
+                    {m.heldUntil && <p className="text-xs whitespace-nowrap text-amber-700 dark:text-amber-400">Held until {dateTime(m.heldUntil)}</p>}
                   </td>
                   <td className="min-w-48 px-3 py-2">
                     <button type="button" className="text-left hover:underline" onClick={() => setOpen(m)}>

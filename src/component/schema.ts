@@ -9,6 +9,9 @@ export const ref = v.object({ type: v.string(), id: v.string() })
 /** An app function, as a handle (createFunctionHandle), and what to pass it. */
 export const callback = v.object({ handle: v.string(), context: v.optional(v.any()) })
 
+/** A bulk email's unsubscribe links, for its List-Unsubscribe headers (core/mime.ts). */
+export const listUnsubscribe = v.object({ url: v.string(), mailto: v.optional(v.string()) })
+
 export const fileInfo = v.object({ filename: v.string(), contentType: v.string(), size: v.number() })
 
 export default defineSchema({
@@ -33,7 +36,17 @@ export default defineSchema({
     drainLease: v.optional(v.object({ id: v.string(), until: v.number() })),
     /** When the takeover drain for a crashed one is scheduled (lease.ts). */
     watchdogAt: v.optional(v.number()),
+    /** Held (quota.ts): its daily cap was reached or Gmail said the account sent too much; queued email waits until then. */
+    heldUntil: v.optional(v.number()),
+    heldReason: v.optional(v.string()),
   }).index('by_key', ['key']),
+
+  /** How many emails a Google account sent on a UTC day, on every line (quota.ts). */
+  accountSends: defineTable({
+    account: v.string(),
+    day: v.string(),
+    count: v.number(),
+  }).index('by_account_day', ['account', 'day']),
 
   /** Google sign-ins in progress: the state sent to Google, hashed. */
   oauthStates: defineTable({
@@ -67,10 +80,16 @@ export default defineSchema({
     ref: v.optional(ref),
     /** A grouping for lists, e.g. the event an email is about. */
     scope: v.optional(v.string()),
+    /** The batch (enqueueMany) it was queued in, whose counts it is in. */
+    batch: v.optional(v.string()),
+    /** A batch message that was resent: its copy is counted instead. */
+    superseded: v.optional(v.boolean()),
     /** Queueing another message with the same chain cancels this one while it is still queued. */
     chain: v.optional(v.string()),
     /** Files the app attaches by name when sending (e.g. 'orientation'). */
     attachments: v.optional(v.array(v.string())),
+    /** One-click unsubscribe links, sent as List-Unsubscribe headers. */
+    listUnsubscribe: v.optional(listUnsubscribe),
     /** Files sent as bytes with sendNow: names and sizes only; the bytes aren't kept, so it can't be resent. */
     files: v.optional(v.array(fileInfo)),
     /** Called once, when the outcome is final. */
@@ -88,6 +107,8 @@ export default defineSchema({
     .index('by_ref', ['ref.type', 'ref.id'])
     .index('by_chain', ['chain', 'status'])
     .index('by_scope', ['scope'])
+    .index('by_batch_status', ['batch', 'status'])
+    .index('by_batch_to', ['batch', 'toText'])
     .index('by_status', ['status'])
     .index('by_sender', ['senderKey'])
     .index('by_kind', ['kind'])
@@ -107,6 +128,18 @@ export default defineSchema({
     body: v.string(),
     updatedAt: v.number(),
     updatedBy: v.optional(v.string()),
+  }).index('by_key', ['key']),
+
+  /** One row per batch (messages.enqueueMany): its messages counted by status, kept as they change (batches.ts). */
+  batches: defineTable({
+    key: v.string(),
+    total: v.number(),
+    queued: v.number(),
+    sent: v.number(),
+    failed: v.number(),
+    cancelled: v.number(),
+    /** Cancelled: nothing more is queued for it. */
+    cancelledAt: v.optional(v.number()),
   }).index('by_key', ['key']),
 
   /** At most one row. A missing row or field means the default in settings.ts. */

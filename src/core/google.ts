@@ -24,6 +24,12 @@ export class GoogleError extends Error {
   constructor(
     message: string,
     readonly auth: boolean,
+    /**
+     * Gmail refused because the account sent too much (a sending limit, a rate limit): not this
+     * email's fault, so it waits rather than counting as a failed attempt. `daily` for the daily
+     * limit; `retryAt` when Google said when to try again.
+     */
+    readonly quota?: { daily: boolean; retryAt?: number },
   ) {
     super(message)
     this.name = 'GoogleError'
@@ -105,8 +111,27 @@ export async function gmailSend(token: string, mime: string): Promise<void> {
     body: mime,
   })
   if (res.ok) return
-  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } }
-  throw new GoogleError(`Gmail answered ${res.status}: ${body.error?.message ?? res.statusText}`, res.status === 401)
+  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string; errors?: { reason?: string }[] } }
+  const message = body.error?.message ?? res.statusText
+  throw new GoogleError(
+    `Gmail answered ${res.status}: ${message}`,
+    res.status === 401,
+    quotaOf(
+      res.status,
+      message,
+      (body.error?.errors ?? []).map((e) => e.reason ?? ''),
+    ),
+  )
+}
+
+const QUOTA_REASONS = ['rateLimitExceeded', 'userRateLimitExceeded', 'dailyLimitExceeded', 'quotaExceeded']
+
+/** Whether Gmail's answer is a sending limit (429, or 403 with a limit reason or "limit exceeded"), and which. */
+export function quotaOf(status: number, message: string, reasons: string[]): GoogleError['quota'] {
+  const limited = status === 429 || (status === 403 && (reasons.some((r) => QUOTA_REASONS.includes(r)) || /limit exceeded/i.test(message)))
+  if (!limited) return undefined
+  const retryAt = Date.parse(/retry after (\S+?)\.?(?:\s|$)/i.exec(message)?.[1] ?? '')
+  return { daily: reasons.includes('dailyLimitExceeded') || /daily/i.test(message), ...(Number.isNaN(retryAt) ? {} : { retryAt }) }
 }
 
 /** Tells Google the app no longer needs the token. Best effort. */

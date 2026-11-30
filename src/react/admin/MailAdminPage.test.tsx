@@ -22,12 +22,15 @@ const message: MailMessage = {
   status: 'failed',
   attempts: 4,
   nextAttemptAt: null,
+  heldUntil: null,
   warning: null,
   error: 'Gmail said no.',
   ref: { type: 'application', id: 'a1' },
   scope: null,
+  batch: null,
   attachments: [],
   files: [],
+  listUnsubscribe: null,
   by: null,
   createdAt: Date.UTC(2026, 10, 14, 15),
   sentAt: null,
@@ -38,7 +41,7 @@ const message: MailMessage = {
 const builtIn = { subject: 'Your offer, {first_name}', body: '<p>{link}</p>' }
 const answers: Record<string, unknown> = {
   texts: [{ kind: 'demo.offer', ...builtIn, custom: false, updatedAt: null, updatedBy: null, builtIn }],
-  senders: { googleReady: true, redirectUri: '', senders: [{ key: 'welcome', title: 'Emails to registrants', sender: null }] },
+  senders: { googleReady: true, redirectUri: '', senders: [{ key: 'welcome', title: 'Emails to registrants', dailyCap: null, sender: null }] },
   failureCount: 1,
   settings: { retentionDays: 183, digestTo: '', retryMinutes: [1, 5, 25] },
   message: { message, html: '<p>Body</p>', text: 'Body' },
@@ -53,7 +56,7 @@ vi.mock('convex/react', () => ({
   },
   usePaginatedQuery: (ref: string, args: unknown) => {
     if (args !== 'skip') asked.push(ref)
-    return { results: [message], status: 'Exhausted', loadMore: () => {} }
+    return { results: (answers.messages as MailMessage[] | undefined) ?? [message], status: 'Exhausted', loadMore: () => {} }
   },
   useMutation: () => vi.fn(),
 }))
@@ -112,6 +115,25 @@ test('the tab is the app’s: choosing one asks it to change; an editable email 
   fireEvent.click(screen.getByRole('button', { name: /Edit/ }))
   expect((screen.getByLabelText('Subject') as HTMLInputElement).value).toBe(builtIn.subject)
   expect(screen.getByText(/no Google account is connected/)).toBeTruthy()
+})
+
+test('a held line, and each email waiting on it, say until when', () => {
+  const saved = { senders: answers.senders, messages: answers.messages }
+  const until = Date.UTC(2030, 0, 2)
+  const sender = { key: 'welcome', account: 'w@example.org', fromEmail: null, fromName: null, replyTo: null, connectedAt: 0, connectedBy: null, lastError: null, lastErrorAt: null }
+  answers.senders = {
+    googleReady: true,
+    redirectUri: '',
+    senders: [{ key: 'welcome', title: 'Emails to registrants', dailyCap: 2, sender: { ...sender, heldUntil: until, heldReason: 'The daily cap of 2 was reached.', sentToday: 2 } }],
+  }
+  answers.messages = [{ ...message, status: 'queued', error: null, heldUntil: until }]
+  render(<MailAdminPage api={api} auth={{}} config={config} tab="senders" onTabChange={() => {}} />)
+  expect(screen.getByText(/Held until .*daily cap of 2 was reached/)).toBeTruthy()
+  expect(screen.getByText(/sent 2 today .*waits once it reaches 2/)).toBeTruthy()
+  cleanup()
+  render(<MailAdminPage api={api} auth={{}} config={config} tab="log" onTabChange={() => {}} />)
+  expect(screen.getByText(/^Held until/)).toBeTruthy()
+  Object.assign(answers, saved)
 })
 
 test('leaving a letter with unsaved changes asks first', () => {

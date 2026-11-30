@@ -8,8 +8,9 @@ import { AttachmentSkipped, Mail, type MailOptions, guardArgs, settledArgs } fro
 import mailTest from '../test.js'
 
 export const config = defineMailConfig({
-  senders: { accounts: { title: 'Account emails' }, welcome: { title: 'Emails to registrants' } },
+  senders: { accounts: { title: 'Account emails' }, welcome: { title: 'Emails to registrants' }, bulk: { title: 'Newsletters', dailyCap: 2 } },
   kinds: {
+    'news.letter': { sender: 'bulk', title: 'Newsletter', when: 'When an admin sends one.' },
     'accounts.verify': { sender: 'accounts', title: 'Confirm your email', when: 'On sign-up.' },
     'demo.offer': {
       sender: 'welcome',
@@ -91,7 +92,14 @@ export const defined = app.defineModules({
     setWanted: app.mutation({ args: { key: v.string(), yes: v.boolean() }, handler: async (ctx, a) => void (await ctx.db.insert('wanted', a)) }),
     /** Queues an offer the way a feature's mutation would. */
     offer: app.mutation({
-      args: { to: v.string(), chain: v.optional(v.string()), guardKey: v.optional(v.string()), attachments: v.optional(v.array(v.string())), sender: v.optional(v.string()) },
+      args: {
+        to: v.string(),
+        chain: v.optional(v.string()),
+        guardKey: v.optional(v.string()),
+        attachments: v.optional(v.array(v.string())),
+        sender: v.optional(v.string()),
+        unsubscribe: v.optional(v.string()),
+      },
       handler: async (ctx, a): Promise<string> =>
         await mail.enqueue(ctx, {
           kind: 'demo.offer',
@@ -102,10 +110,30 @@ export const defined = app.defineModules({
           chain: a.chain,
           attachments: a.attachments,
           sender: a.sender as 'welcome' | undefined,
+          listUnsubscribe: a.unsubscribe ? { url: a.unsubscribe, mailto: 'unsubscribe@example.org' } : undefined,
           onSettled: { fn: defined.internal.app.settled, context: { app: 'app1' } },
           guard: a.guardKey ? { fn: defined.internal.app.stillWanted, context: a.guardKey } : undefined,
         }),
     }),
+    /** Queues a blast the way an app's page-at-a-time mutation would. */
+    blast: app.mutation({
+      args: { batch: v.string(), to: v.array(v.string()), sender: v.optional(v.string()) },
+      handler: async (ctx, { batch, to, sender = 'welcome' }) =>
+        await mail.enqueueMany(
+          ctx,
+          batch,
+          to.map((address) => ({
+            kind: 'accounts.verify' as const,
+            sender: sender as 'welcome',
+            to: address,
+            subject: 'News',
+            text: 'Hello',
+            listUnsubscribe: { url: `https://app.example.org/u/${address}` },
+          })),
+        ),
+    }),
+    batchCounts: app.query({ args: { batch: v.string() }, handler: async (ctx, { batch }) => await mail.batchCounts(ctx, batch) }),
+    cancelBatch: app.mutation({ args: { batch: v.string() }, handler: async (ctx, { batch }) => await mail.cancelBatch(ctx, batch) }),
     sendNow: app.action({
       args: { to: v.string(), withFile: v.optional(v.boolean()), attachments: v.optional(v.array(v.string())) },
       handler: async (ctx, a): Promise<{ id: string; ok: boolean; error?: string; warning?: string }> =>

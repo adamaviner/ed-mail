@@ -5,5 +5,22 @@ const nobody = async () => {
   throw new Error('Not allowed')
 }
 
-export const { senders, startConnect, updateSender, disconnect, sendTest, retryFailed, messages, searchMessages, message, resend, failureCount, settings, updateSettings, texts, saveText, resetText } =
-  mail.adminApi({ requireAdmin: nobody, requireStaff: nobody })
+export const {
+  senders,
+  startConnect,
+  shareConnection,
+  updateSender,
+  disconnect,
+  sendTest,
+  retryFailed,
+  messages,
+  searchMessages,
+  message,
+  resend,
+  failureCount,
+  settings,
+  updateSettings,
+  texts,
+  saveText,
+  resetText,
+} = mail.adminApi({ requireAdmin: nobody, requireStaff: nobody })

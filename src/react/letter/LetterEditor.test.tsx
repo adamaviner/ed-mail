@@ -76,7 +76,21 @@ beforeEach(() => {
       {
         key: 'wexers',
         title: 'Event wexers',
-        sender: { key: 'wexers', account: 'wex@example.org', fromEmail: null, fromName: 'Earthdance', replyTo: null, connectedAt: 0, connectedBy: null, lastError: null, lastErrorAt: null },
+        dailyCap: null,
+        sender: {
+          key: 'wexers',
+          account: 'wex@example.org',
+          fromEmail: null,
+          fromName: 'Earthdance',
+          replyTo: null,
+          connectedAt: 0,
+          connectedBy: null,
+          lastError: null,
+          lastErrorAt: null,
+          heldUntil: null,
+          heldReason: null,
+          sentToday: 0,
+        },
       },
     ],
   }
@@ -173,7 +187,7 @@ test('Send test to me sends the preview from the kind’s sender', async () => {
 })
 
 test('without a connected sender it warns, and the test can’t be sent', () => {
-  server.senders = { ...server.senders, senders: [{ key: 'wexers', title: 'Event wexers', sender: null }] }
+  server.senders = { ...server.senders, senders: [{ key: 'wexers', title: 'Event wexers', dailyCap: null, sender: null }] }
   const onChangeSender = vi.fn()
   render(<LetterEditor api={api} auth={auth} config={config} kind="wexers.approved" onChangeSender={onChangeSender} />)
   expect(screen.getByText(/no Google account is connected for event wexers/)).toBeTruthy()

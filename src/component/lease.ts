@@ -23,7 +23,8 @@ export async function ensureDrain(ctx: MutationCtx, senderKey: string, dueAt: nu
   const sender = await senderDoc(ctx, senderKey)
   if (!sender) return null
   const lease = sender.drainLease
-  const at = Math.max(dueAt, now)
+  // A held line (quota.ts) sends nothing before it is let go.
+  const at = Math.max(dueAt, now, sender.heldUntil ?? 0)
   if (lease && lease.until > now && lease.until - LEASE_MS <= at) {
     if ((sender.watchdogAt ?? 0) >= lease.until) return null
     await ctx.db.patch(sender._id, { watchdogAt: lease.until })

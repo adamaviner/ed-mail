@@ -13,6 +13,9 @@ export interface SentMail {
   html: string
   text: string
   attachments: { filename: string; contentType: string; size: number }[]
+  /** The List-Unsubscribe and List-Unsubscribe-Post headers, when the email has them. */
+  listUnsubscribe?: string
+  listUnsubscribePost?: string
   /** The access token it was sent with. */
   auth: string | null
   raw: string
@@ -62,7 +65,20 @@ export function parseMime(raw: string): Omit<SentMail, 'auth' | 'raw'> {
     else if (type === 'text/html') html = decoder.decode(bytes)
     else if (type === 'text/plain') text = decoder.decode(bytes)
   }
-  return { from: header('From') ?? '', to: list('To'), cc: list('Cc'), replyTo: header('Reply-To'), subject: header('Subject') ?? '', html, text, attachments }
+  const unsubscribe = header('List-Unsubscribe')
+  const unsubscribePost = header('List-Unsubscribe-Post')
+  return {
+    from: header('From') ?? '',
+    to: list('To'),
+    cc: list('Cc'),
+    replyTo: header('Reply-To'),
+    subject: header('Subject') ?? '',
+    html,
+    text,
+    attachments,
+    ...(unsubscribe ? { listUnsubscribe: unsubscribe } : {}),
+    ...(unsubscribePost ? { listUnsubscribePost: unsubscribePost } : {}),
+  }
 }
 
 export function fakeGoogle({ email = 'sender@example.org', scope = 'openid email https://www.googleapis.com/auth/gmail.send', fallback }: FakeGoogleOptions = {}) {
