@@ -9,6 +9,9 @@ export const ref = v.object({ type: v.string(), id: v.string() })
 /** An app function, as a handle (createFunctionHandle), and what to pass it. */
 export const callback = v.object({ handle: v.string(), context: v.optional(v.any()) })
 
+/** A bulk email's unsubscribe links, for its List-Unsubscribe headers (core/mime.ts). */
+export const listUnsubscribe = v.object({ url: v.string(), mailto: v.optional(v.string()) })
+
 export const fileInfo = v.object({ filename: v.string(), contentType: v.string(), size: v.number() })
 
 export default defineSchema({
@@ -71,6 +74,8 @@ export default defineSchema({
     chain: v.optional(v.string()),
     /** Files the app attaches by name when sending (e.g. 'orientation'). */
     attachments: v.optional(v.array(v.string())),
+    /** One-click unsubscribe links, sent as List-Unsubscribe headers. */
+    listUnsubscribe: v.optional(listUnsubscribe),
     /** Files sent as bytes with sendNow: names and sizes only; the bytes aren't kept, so it can't be resent. */
     files: v.optional(v.array(fileInfo)),
     /** Called once, when the outcome is final. */

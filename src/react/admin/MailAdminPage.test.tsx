@@ -28,6 +28,7 @@ const message: MailMessage = {
   scope: null,
   attachments: [],
   files: [],
+  listUnsubscribe: null,
   by: null,
   createdAt: Date.UTC(2026, 10, 14, 15),
   sentAt: null,

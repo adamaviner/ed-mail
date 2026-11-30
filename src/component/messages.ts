@@ -7,7 +7,7 @@ import { mutation, query, type MutationCtx } from './_generated/server.js'
 import { ensureDrain } from './lease.js'
 
 const drainToSchedule = v.object({ leaseId: v.string(), at: v.number() })
-import { callback, fileInfo, messageStatus, ref } from './schema.js'
+import { callback, fileInfo, listUnsubscribe, messageStatus, ref } from './schema.js'
 import { senderDoc } from './senders.js'
 
 export const messageView = v.object({
@@ -27,6 +27,7 @@ export const messageView = v.object({
   scope: v.union(v.string(), v.null()),
   attachments: v.array(v.string()),
   files: v.array(fileInfo),
+  listUnsubscribe: v.union(listUnsubscribe, v.null()),
   by: v.union(v.string(), v.null()),
   createdAt: v.number(),
   sentAt: v.union(v.number(), v.null()),
@@ -52,6 +53,7 @@ export function view(m: Doc<'messages'>) {
     scope: m.scope ?? null,
     attachments: m.attachments ?? [],
     files: m.files ?? [],
+    listUnsubscribe: m.listUnsubscribe ?? null,
     by: m.by ?? null,
     createdAt: m._creationTime,
     sentAt: m.sentAt ?? null,
@@ -75,6 +77,7 @@ const newMessage = {
   scope: v.optional(v.string()),
   chain: v.optional(v.string()),
   attachments: v.optional(v.array(v.string())),
+  listUnsubscribe: v.optional(listUnsubscribe),
   onSettled: v.optional(callback),
   guard: v.optional(callback),
   by: v.optional(v.string()),
@@ -300,6 +303,7 @@ export const resend = mutation({
       scope: m.scope,
       chain: m.chain,
       attachments: m.attachments,
+      listUnsubscribe: m.listUnsubscribe,
       onSettled: m.onSettled,
       by,
       resendOf: id,

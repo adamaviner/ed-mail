@@ -75,6 +75,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
                 }>;
                 id: string;
                 kind: string;
+                listUnsubscribe: { mailto?: string; url: string } | null;
                 nextAttemptAt: number | null;
                 ref: { id: string; type: string } | null;
                 replyTo: string | null;
@@ -153,6 +154,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files: Array<{ contentType: string; filename: string; size: number }>;
           id: string;
           kind: string;
+          listUnsubscribe: { mailto?: string; url: string } | null;
           nextAttemptAt: number | null;
           ref: { id: string; type: string } | null;
           replyTo: string | null;
@@ -188,6 +190,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           guard?: { context?: any; handle: string };
           html: string;
           kind: string;
+          listUnsubscribe?: { mailto?: string; url: string };
           now: number;
           onSettled?: { context?: any; handle: string };
           ref?: { id: string; type: string };
@@ -237,6 +240,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files: Array<{ contentType: string; filename: string; size: number }>;
           id: string;
           kind: string;
+          listUnsubscribe: { mailto?: string; url: string } | null;
           nextAttemptAt: number | null;
           ref: { id: string; type: string } | null;
           replyTo: string | null;
@@ -272,6 +276,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             }>;
             id: string;
             kind: string;
+            listUnsubscribe: { mailto?: string; url: string } | null;
             nextAttemptAt: number | null;
             ref: { id: string; type: string } | null;
             replyTo: string | null;
@@ -323,6 +328,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             }>;
             id: string;
             kind: string;
+            listUnsubscribe: { mailto?: string; url: string } | null;
             nextAttemptAt: number | null;
             ref: { id: string; type: string } | null;
             replyTo: string | null;
@@ -382,6 +388,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files: Array<{ contentType: string; filename: string; size: number }>;
           id: string;
           kind: string;
+          listUnsubscribe: { mailto?: string; url: string } | null;
           nextAttemptAt: number | null;
           ref: { id: string; type: string } | null;
           replyTo: string | null;
@@ -413,6 +420,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           guard?: { context?: any; handle: string };
           html: string;
           kind: string;
+          listUnsubscribe?: { mailto?: string; url: string };
           now: number;
           onSettled?: { context?: any; handle: string };
           ref?: { id: string; type: string };
@@ -441,6 +449,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           files: Array<{ contentType: string; filename: string; size: number }>;
           id: string;
           kind: string;
+          listUnsubscribe: { mailto?: string; url: string } | null;
           nextAttemptAt: number | null;
           ref: { id: string; type: string } | null;
           replyTo: string | null;

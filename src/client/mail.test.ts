@@ -99,6 +99,18 @@ describe('senders', () => {
 })
 
 describe('queueing and the drain', () => {
+  test('one-click unsubscribe links go out as headers, and stay on a resend; a bad link is refused', async () => {
+    const { t, connect, settle, log } = await setup()
+    await connect()
+    const id = await t.mutation(api.app.offer, { to: 'ana@example.org', unsubscribe: 'https://app.example.org/unsubscribe?t=abc' })
+    await settle()
+    expect(google.sent[0]).toMatchObject({ listUnsubscribe: '<https://app.example.org/unsubscribe?t=abc>, <mailto:unsubscribe@example.org>', listUnsubscribePost: 'List-Unsubscribe=One-Click' })
+    expect((await log())[0].listUnsubscribe).toEqual({ url: 'https://app.example.org/unsubscribe?t=abc', mailto: 'unsubscribe@example.org' })
+    const copy = await t.run(async (ctx) => await ctx.runMutation(app.components.mail.messages.resend, { id, senderTitle: 'Emails to registrants', now: Date.now() }))
+    expect((await log()).find((m) => m.id === copy.id)!.listUnsubscribe).toEqual({ url: 'https://app.example.org/unsubscribe?t=abc', mailto: 'unsubscribe@example.org' })
+    await expect(t.mutation(api.app.offer, { to: 'ana@example.org', unsubscribe: 'https://x.org/a\r\nBcc: b@c.d' })).rejects.toThrow(/https address/)
+  })
+
   test('a queued email goes out once, is logged with its body, and onSettled hears once', async () => {
     const { t, connect, settle, log, outcomes } = await setup()
     await connect()

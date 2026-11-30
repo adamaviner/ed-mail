@@ -91,7 +91,14 @@ export const defined = app.defineModules({
     setWanted: app.mutation({ args: { key: v.string(), yes: v.boolean() }, handler: async (ctx, a) => void (await ctx.db.insert('wanted', a)) }),
     /** Queues an offer the way a feature's mutation would. */
     offer: app.mutation({
-      args: { to: v.string(), chain: v.optional(v.string()), guardKey: v.optional(v.string()), attachments: v.optional(v.array(v.string())), sender: v.optional(v.string()) },
+      args: {
+        to: v.string(),
+        chain: v.optional(v.string()),
+        guardKey: v.optional(v.string()),
+        attachments: v.optional(v.array(v.string())),
+        sender: v.optional(v.string()),
+        unsubscribe: v.optional(v.string()),
+      },
       handler: async (ctx, a): Promise<string> =>
         await mail.enqueue(ctx, {
           kind: 'demo.offer',
@@ -102,6 +109,7 @@ export const defined = app.defineModules({
           chain: a.chain,
           attachments: a.attachments,
           sender: a.sender as 'welcome' | undefined,
+          listUnsubscribe: a.unsubscribe ? { url: a.unsubscribe, mailto: 'unsubscribe@example.org' } : undefined,
           onSettled: { fn: defined.internal.app.settled, context: { app: 'app1' } },
           guard: a.guardKey ? { fn: defined.internal.app.stillWanted, context: a.guardKey } : undefined,
         }),

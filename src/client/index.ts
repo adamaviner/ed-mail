@@ -12,7 +12,7 @@ import type { ComponentApi } from '../component/_generated/component.js'
 import { type BuiltInKind, type MailConfig, textProblem } from '../core/config.js'
 import { emailShell, htmlToText } from '../core/emailHtml.js'
 import { GMAIL_SEND_SCOPE, GoogleError, type GoogleClient, accessToken, authUrl, exchangeCode, gmailSend, revoke } from '../core/google.js'
-import { type MimeAttachment, buildMime } from '../core/mime.js'
+import { type ListUnsubscribe, type MimeAttachment, buildMime, listUnsubscribeProblem } from '../core/mime.js'
 import { safeHtml } from '../core/safeHtml.js'
 import { escapeHtml, isEmail, textToHtml } from '../core/text.js'
 import { decryptToken, encryptToken } from '../core/tokenCrypt.js'
@@ -60,6 +60,12 @@ export interface OutgoingMessage<C extends MailConfig> {
   chain?: string
   /** Named files (MailOptions.attachments), fetched when sending. */
   attachments?: string[]
+  /**
+   * One-click unsubscribe for bulk email (Gmail and Yahoo require it of bulk senders): sent as the
+   * List-Unsubscribe and List-Unsubscribe-Post headers. `url` is https and unique to the recipient,
+   * and must unsubscribe them on a POST without asking anything more.
+   */
+  listUnsubscribe?: ListUnsubscribe
   /** Called once with the final outcome: sent, or failed after the retries. */
   onSettled?: { fn: SettledRef; context?: unknown }
   /** Asked before each attempt whether the email is still wanted; if not, it is cancelled quietly. */
@@ -249,6 +255,8 @@ export class Mail<C extends MailConfig> {
     for (const a of [...to, ...(cc ?? []), ...(msg.replyTo ? [msg.replyTo] : [])]) if (!isEmail(a)) throw new ConvexError(`“${a}” isn’t an email address.`)
     if (!to.length) throw new ConvexError('An email needs a recipient.')
     if (msg.html === undefined && msg.text === undefined) throw new ConvexError('An email needs a body.')
+    const unsubscribeProblem = msg.listUnsubscribe && listUnsubscribeProblem(msg.listUnsubscribe)
+    if (unsubscribeProblem) throw new ConvexError(unsubscribeProblem)
     // A text-only email gets the same frame as the rest; the plain text comes from the body, not the frame.
     const html = msg.html ?? emailShell(textToHtml(msg.text ?? ''))
     const text = msg.text ?? htmlToText(msg.html ?? '')
@@ -267,6 +275,7 @@ export class Mail<C extends MailConfig> {
       scope: msg.scope,
       chain: msg.chain,
       attachments: msg.attachments?.length ? msg.attachments : undefined,
+      listUnsubscribe: msg.listUnsubscribe,
       onSettled: msg.onSettled ? { handle: await createFunctionHandle(msg.onSettled.fn), context: msg.onSettled.context } : undefined,
       guard: msg.guard ? { handle: await createFunctionHandle(msg.guard.fn), context: msg.guard.context } : undefined,
       by: msg.by,
@@ -419,7 +428,7 @@ export class Mail<C extends MailConfig> {
     return got.token
   }
 
-  private mime(creds: Credentials, m: { to: string[]; cc?: string[]; replyTo?: string; subject: string; html: string; text: string }, files: MimeAttachment[]) {
+  private mime(creds: Credentials, m: { to: string[]; cc?: string[]; replyTo?: string; subject: string; html: string; text: string; listUnsubscribe?: ListUnsubscribe }, files: MimeAttachment[]) {
     return buildMime({
       from: { email: creds.fromEmail ?? creds.account, name: creds.fromName },
       to: m.to,
@@ -429,6 +438,7 @@ export class Mail<C extends MailConfig> {
       html: m.html,
       text: m.text,
       attachments: files,
+      listUnsubscribe: m.listUnsubscribe,
     })
   }
 
@@ -518,7 +528,7 @@ export class Mail<C extends MailConfig> {
         try {
           creds ??= await ctx.runQuery(this.component.senders.credentials, { key: senderKey })
           if (!creds) throw new Error(`No Google account is connected for ${title}.`)
-          const mime = this.mime(creds, { ...m, replyTo: m.replyTo ?? undefined, html, text }, attached.files)
+          const mime = this.mime(creds, { ...m, replyTo: m.replyTo ?? undefined, listUnsubscribe: m.listUnsubscribe ?? undefined, html, text }, attached.files)
           token ??= await this.token(ctx, creds)
           try {
             await gmailSend(token, mime)

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest'
 import { defineMailConfig, textProblem } from './config.js'
 import { GoogleError, accessToken, exchangeCode } from './google.js'
 import { emailDocument } from './emailHtml.js'
-import { buildMime } from './mime.js'
+import { buildMime, listUnsubscribeProblem } from './mime.js'
 import { renderText } from './render.js'
 import { bodyHtml, fillTemplate, missingPlaceholders, placeholdersIn, unknownPlaceholders } from './template.js'
 import { textToHtml } from './text.js'
@@ -48,6 +48,19 @@ describe('mime', () => {
   test('no header injection through names or addresses', () => {
     const raw = buildMime({ from: { email: 'x@example.org', name: 'Evil\r\nBcc: a@b.c' }, to: ['y@example.org\r\nBcc: z@b.c'], subject: 'S\r\nBcc: q@b.c', html: '' }, 'B')
     expect(raw).not.toMatch(/\r\nBcc:/)
+  })
+
+  test('one-click unsubscribe headers, and links that could break the header are refused', () => {
+    const mail = { from: { email: 'x@example.org' }, to: ['y@example.org'], subject: 'S', html: '' }
+    const raw = buildMime({ ...mail, listUnsubscribe: { url: 'https://example.org/u?t=abc', mailto: 'unsub@example.org' } }, 'B')
+    expect(raw).toContain('List-Unsubscribe: <https://example.org/u?t=abc>, <mailto:unsub@example.org>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n')
+    expect(parseMime(raw)).toMatchObject({ listUnsubscribe: '<https://example.org/u?t=abc>, <mailto:unsub@example.org>', listUnsubscribePost: 'List-Unsubscribe=One-Click' })
+    expect(listUnsubscribeProblem({ url: 'https://example.org/u' })).toBeNull()
+    for (const url of ['http://example.org/u', 'https://example.org/u\r\nBcc: a@b.c', 'https://example.org/a>, <https://evil.org', 'not a link']) {
+      expect(listUnsubscribeProblem({ url })).toMatch(/https address/)
+      expect(buildMime({ ...mail, listUnsubscribe: { url } }, 'B')).not.toContain('List-Unsubscribe')
+    }
+    expect(listUnsubscribeProblem({ url: 'https://example.org/u', mailto: 'a@b.c\r\nBcc: x@y.z' })).toMatch(/email address/)
   })
 })
 
