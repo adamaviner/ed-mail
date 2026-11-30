@@ -96,6 +96,12 @@ example/src    its Admin → Email page, typechecked only
   each account's count today and "Held until ...", and the log marks each waiting email.
   `GMAIL_DAILY_LIMITS` (`@earthdance/mail/core`) has Google's numbers (Workspace 2000, personal
   500); Google counts a rolling 24 hours, so set a cap a little under them.
+- **A separate line for bulk email.** Give blasts their own sender line, on the same Google account
+  as the transactional one if need be (Senders → "Use <account>", or `mail.shareConnection`,
+  copies another line's sign-in without signing in again). Each line has its own queue and drain,
+  so a blast's backlog can't hold up a receipt; with a lower `dailyCap` on the bulk line than on
+  the transactional one, the difference of the account's daily allowance stays for transactional
+  email.
 - `guard` is asked before each attempt whether the email is still wanted (e.g. the offer wasn't
   withdrawn); if not, the email is cancelled quietly. `chain`: queueing an email with the same chain
   cancels an older one still queued, so pressing Resend during retries sends once.
@@ -263,6 +269,7 @@ OAuth client id and secret, or null), `encryptionSecret`, `siteUrl`, `callbackPa
 | `digest(ctx)`                                                   | action           | Sends the failure report, if an address is set and something failed.                                                                                                                                                                                                               |
 | `worker()`                                                      | –                | `{ drain, revoke, digest }` internal actions to export from `convex/mailWorker.ts`.                                                                                                                                                                                                |
 | `adminApi({ requireAdmin, requireStaff, keepGrant })`           | –                | The public functions the React package calls, behind the app's own checks.                                                                                                                                                                                                         |
+| `shareConnection(ctx, sender, fromSender)`                      | mutation         | Connects a line to the Google account another line is signed in to (adminApi: `shareConnection`).                                                                                                                                                                                  |
 | `startConnect` / `handleOAuthCallback` / `registerRoutes(http)` | –                | Google sign-in for a line.                                                                                                                                                                                                                                                         |
 
 Also: `settledArgs` / `guardArgs` (validators for the app's `onSettled` mutation and `guard`

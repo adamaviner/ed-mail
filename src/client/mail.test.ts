@@ -169,6 +169,25 @@ describe('batches', () => {
   })
 })
 
+describe('sharing an account between lines', () => {
+  test('a line can use the account another line signed in to; disconnecting it doesn’t revoke the shared grant', async () => {
+    const { t, connect, settle } = await setup()
+    await connect('welcome', 'c1')
+    await t.mutation(api.mailAdmin.updateSender, { auth: ADMIN, senderKey: 'welcome', fromEmail: '', fromName: 'Earthdance', replyTo: '' })
+    await expect(t.mutation(api.mailAdmin.shareConnection, { auth: STAFF, senderKey: 'bulk', fromKey: 'welcome' })).rejects.toThrow('Not allowed')
+    await expect(t.mutation(api.mailAdmin.shareConnection, { auth: ADMIN, senderKey: 'bulk', fromKey: 'accounts' })).rejects.toThrow(/isn’t connected/)
+    expect(await t.mutation(api.mailAdmin.shareConnection, { auth: ADMIN, senderKey: 'bulk', fromKey: 'welcome' })).toEqual({ account: 'welcome@example.org' })
+    const { senders } = await t.query(api.mailAdmin.senders, { auth: ADMIN })
+    expect(senders.find((s) => s.key === 'bulk')!.sender).toMatchObject({ account: 'welcome@example.org', fromName: 'Earthdance', connectedBy: 'Admin' })
+    await t.mutation(api.app.blast, { batch: 'news', sender: 'bulk', to: ['a@example.org'] })
+    await settle()
+    expect(google.sent[0]).toMatchObject({ from: '"Earthdance" <welcome@example.org>', to: ['a@example.org'] })
+    await t.mutation(api.mailAdmin.disconnect, { auth: ADMIN, senderKey: 'bulk' })
+    await settle()
+    expect(google.revoked).toEqual([])
+  })
+})
+
 describe('daily caps and Gmail’s limits', () => {
   const HOUR = 60 * MINUTE
   const tomorrow = Date.parse('2030-01-02T00:00:00Z')

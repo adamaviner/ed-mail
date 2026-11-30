@@ -762,6 +762,12 @@ export class Mail<C extends MailConfig> {
     }
   }
 
+  /** Connects a line to the Google account another line is signed in to (see senders.shareConnection). */
+  async shareConnection(ctx: RunMutationCtx, senderKey: SenderOf<C>, fromKey: SenderOf<C>, by?: string): Promise<{ account: string }> {
+    if (!(senderKey in this.config.senders) || !(fromKey in this.config.senders)) throw new ConvexError('Unknown sender line.')
+    return await ctx.runMutation(this.component.senders.shareConnection, { key: senderKey, fromKey, by, now: Date.now() })
+  }
+
   /** Adds the Google callback to the app's router, when nothing else of the app's uses the same path. */
   registerRoutes(http: HttpRouter) {
     http.route({

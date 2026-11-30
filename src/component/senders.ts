@@ -156,6 +156,38 @@ export const finishConnect = mutation({
   },
 })
 
+/**
+ * Connects a line to the Google account another line already signed in to, without signing in
+ * again: e.g. a line for bulk email on the same account as the transactional one, so each has its
+ * own queue and drain (a blast can't hold up a receipt) while the account's daily count is shared.
+ */
+export const shareConnection = mutation({
+  args: { key: v.string(), fromKey: v.string(), by: v.optional(v.string()), now: v.number() },
+  returns: v.object({ account: v.string() }),
+  handler: async (ctx, { key, fromKey, by, now }) => {
+    if (key === fromKey) throw new ConvexError('Choose another line to share its account.')
+    const from = await senderDoc(ctx, fromKey)
+    if (!from) throw new ConvexError('That line isn’t connected to a Google account.')
+    const row = {
+      account: from.account,
+      refreshTokenEnc: from.refreshTokenEnc,
+      fromEmail: from.fromEmail,
+      fromName: from.fromName,
+      replyTo: from.replyTo,
+      connectedAt: now,
+      connectedBy: by,
+      lastError: undefined,
+      lastErrorAt: undefined,
+      accessTokenEnc: undefined,
+      accessTokenExpiresAt: undefined,
+    }
+    const existing = await senderDoc(ctx, key)
+    if (existing) await ctx.db.patch(existing._id, row)
+    else await ctx.db.insert('senders', { key, ...row })
+    return { account: from.account }
+  },
+})
+
 /** Copies a sender as it is, token included: for an app moving its existing sign-ins into the library. */
 export const importSender = mutation({
   args: {

@@ -26,7 +26,7 @@ export function SendersTab<C extends MailConfig>({ api, auth, config }: MailAdmi
         </p>
         <ul className="divide-y rounded-lg border">
           {data.senders.map((line) => (
-            <SenderRow key={line.key} api={api} auth={auth} config={config} line={line} googleReady={data.googleReady} />
+            <SenderRow key={line.key} api={api} auth={auth} config={config} line={line} others={data.senders.filter((l) => l.key !== line.key)} googleReady={data.googleReady} />
           ))}
         </ul>
       </section>
@@ -34,8 +34,9 @@ export function SendersTab<C extends MailConfig>({ api, auth, config }: MailAdmi
   )
 }
 
-function SenderRow<C extends MailConfig>({ api, auth, config, line, googleReady }: MailAdminBase<C> & { line: SenderLine; googleReady: boolean }) {
+function SenderRow<C extends MailConfig>({ api, auth, config, line, others, googleReady }: MailAdminBase<C> & { line: SenderLine; others: SenderLine[]; googleReady: boolean }) {
   const startConnect = useMutation(api.startConnect)
+  const shareConnection = useMutation(api.shareConnection)
   const disconnect = useMutation(api.disconnect)
   const sendTest = useMutation(api.sendTest)
   const retryFailed = useMutation(api.retryFailed)
@@ -43,6 +44,8 @@ function SenderRow<C extends MailConfig>({ api, auth, config, line, googleReady 
   const [done, setDone] = useState<string | null>(null)
   const { sender } = line
   const sends = kindsFrom(config, line.key).filter(([, k]) => k.email !== false)
+  // Other lines' accounts this one could send from without signing in again, one button per account.
+  const shareable = others.filter((l, i) => l.sender && l.sender.account !== sender?.account && others.findIndex((o) => o.sender?.account === l.sender!.account) === i)
 
   const signIn = () =>
     saver.save(async () => {
@@ -116,6 +119,22 @@ function SenderRow<C extends MailConfig>({ api, auth, config, line, googleReady 
               <RefreshCw /> Retry failed emails
             </Button>
           )}
+          {shareable.map((other) => (
+            <Button
+              key={other.key}
+              variant="outline"
+              disabled={saver.busy}
+              title={`Send from the account ${other.title} uses, without signing in again. Each line keeps its own queue; the account's daily count is shared.`}
+              onClick={() =>
+                act(async () => {
+                  const { account } = await shareConnection({ auth, senderKey: line.key, fromKey: other.key })
+                  return `This line now sends from ${account}.`
+                })
+              }
+            >
+              Use {other.sender!.account}
+            </Button>
+          ))}
           <Button variant={sender ? 'outline' : 'default'} disabled={!googleReady || saver.busy} onClick={() => void signIn()}>
             {sender ? 'Use another account' : 'Sign in with Google'}
           </Button>

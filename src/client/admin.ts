@@ -59,6 +59,15 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
       },
     }),
 
+    /** Connects a line to the account another line is signed in to, without signing in again. */
+    shareConnection: mutationGeneric({
+      args: { auth, senderKey: v.string(), fromKey: v.string() },
+      handler: async (ctx, a) => {
+        const who = await o.requireAdmin(ctx, a.auth)
+        return await mail.shareConnection(ctx, a.senderKey as never, a.fromKey as never, who.name)
+      },
+    }),
+
     updateSender: mutationGeneric({
       args: { auth, senderKey: v.string(), fromEmail: v.string(), fromName: v.string(), replyTo: v.string() },
       handler: async (ctx, { auth, senderKey, ...fields }) => {

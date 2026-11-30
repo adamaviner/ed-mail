@@ -670,6 +670,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      shareConnection: FunctionReference<
+        "mutation",
+        "internal",
+        { by?: string; fromKey: string; key: string; now: number },
+        { account: string },
+        Name
+      >;
       startConnect: FunctionReference<
         "mutation",
         "internal",
