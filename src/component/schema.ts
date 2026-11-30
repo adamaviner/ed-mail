@@ -70,6 +70,10 @@ export default defineSchema({
     ref: v.optional(ref),
     /** A grouping for lists, e.g. the event an email is about. */
     scope: v.optional(v.string()),
+    /** The batch (enqueueMany) it was queued in, whose counts it is in. */
+    batch: v.optional(v.string()),
+    /** A batch message that was resent: its copy is counted instead. */
+    superseded: v.optional(v.boolean()),
     /** Queueing another message with the same chain cancels this one while it is still queued. */
     chain: v.optional(v.string()),
     /** Files the app attaches by name when sending (e.g. 'orientation'). */
@@ -93,6 +97,8 @@ export default defineSchema({
     .index('by_ref', ['ref.type', 'ref.id'])
     .index('by_chain', ['chain', 'status'])
     .index('by_scope', ['scope'])
+    .index('by_batch_status', ['batch', 'status'])
+    .index('by_batch_to', ['batch', 'toText'])
     .index('by_status', ['status'])
     .index('by_sender', ['senderKey'])
     .index('by_kind', ['kind'])
@@ -112,6 +118,18 @@ export default defineSchema({
     body: v.string(),
     updatedAt: v.number(),
     updatedBy: v.optional(v.string()),
+  }).index('by_key', ['key']),
+
+  /** One row per batch (messages.enqueueMany): its messages counted by status, kept as they change (batches.ts). */
+  batches: defineTable({
+    key: v.string(),
+    total: v.number(),
+    queued: v.number(),
+    sent: v.number(),
+    failed: v.number(),
+    cancelled: v.number(),
+    /** Cancelled: nothing more is queued for it. */
+    cancelledAt: v.optional(v.number()),
   }).index('by_key', ['key']),
 
   /** At most one row. A missing row or field means the default in settings.ts. */

@@ -114,6 +114,25 @@ export const defined = app.defineModules({
           guard: a.guardKey ? { fn: defined.internal.app.stillWanted, context: a.guardKey } : undefined,
         }),
     }),
+    /** Queues a blast the way an app's page-at-a-time mutation would. */
+    blast: app.mutation({
+      args: { batch: v.string(), to: v.array(v.string()) },
+      handler: async (ctx, { batch, to }) =>
+        await mail.enqueueMany(
+          ctx,
+          batch,
+          to.map((address) => ({
+            kind: 'accounts.verify' as const,
+            sender: 'welcome' as const,
+            to: address,
+            subject: 'News',
+            text: 'Hello',
+            listUnsubscribe: { url: `https://app.example.org/u/${address}` },
+          })),
+        ),
+    }),
+    batchCounts: app.query({ args: { batch: v.string() }, handler: async (ctx, { batch }) => await mail.batchCounts(ctx, batch) }),
+    cancelBatch: app.mutation({ args: { batch: v.string() }, handler: async (ctx, { batch }) => await mail.cancelBatch(ctx, batch) }),
     sendNow: app.action({
       args: { to: v.string(), withFile: v.optional(v.boolean()), attachments: v.optional(v.array(v.string())) },
       handler: async (ctx, a): Promise<{ id: string; ok: boolean; error?: string; warning?: string }> =>

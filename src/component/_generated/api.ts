@@ -8,6 +8,7 @@
  * @module
  */
 
+import type * as batches from "../batches.js";
 import type * as drain from "../drain.js";
 import type * as lease from "../lease.js";
 import type * as maintenance from "../maintenance.js";
@@ -24,6 +25,7 @@ import type {
 import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
+  batches: typeof batches;
   drain: typeof drain;
   lease: typeof lease;
   maintenance: typeof maintenance;

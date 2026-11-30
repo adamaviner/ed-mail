@@ -103,7 +103,15 @@ export function adminApi<C extends MailConfig>(mail: Mail<C>, o: AdminApiOptions
 
     /** The log, newest first, without bodies (staff may see it). */
     messages: queryGeneric({
-      args: { auth, paginationOpts: paginationOptsValidator, status: v.optional(status), senderKey: v.optional(v.string()), kind: v.optional(v.string()), scope: v.optional(v.string()) },
+      args: {
+        auth,
+        paginationOpts: paginationOptsValidator,
+        status: v.optional(status),
+        senderKey: v.optional(v.string()),
+        kind: v.optional(v.string()),
+        scope: v.optional(v.string()),
+        batch: v.optional(v.string()),
+      },
       handler: async (ctx, { auth, ...args }) => {
         await o.requireStaff(ctx, auth)
         return await ctx.runQuery(c.messages.list, args)

@@ -97,6 +97,41 @@ example/src    its Admin → Email page, typechecked only
   senders. `url` is https, unique to the recipient, and must unsubscribe them on a POST without
   asking more. The links are checked when queued (no line breaks, commas or angle brackets), so
   they can't add headers of their own; there is no general headers field for the same reason.
+- **Batches** (an email blast): `mail.enqueueMany(ctx, batch, messages)` queues up to 500 emails
+  under one batch key in the caller's transaction, and `mail.batchCounts(ctx, batch)` reads
+  `{ total, queued, sent, failed, cancelled, cancelledAt }`. Each message counts once, in the
+  bucket of its current status: a retry or "Retry failed" moves it back to queued and on to its
+  new outcome, and a resend moves its count to the copy (the original can then be neither resent
+  nor retried again). A message to the same recipients as one already in the batch is skipped, so
+  queueing a page twice is harmless. A message the library refuses (not an address) comes back
+  `refused` and is counted failed, without failing the page. `mail.cancelBatch(ctx, batch)`
+  cancels what's still queued, 500 a call (`more`: call again), and makes later `enqueueMany`
+  calls for it return `cancelled: true`; an email already being sent goes out.
+- **How much one call may queue.** A Convex mutation may write 16,000 documents and 16 MiB. Each
+  queued email writes two (the message and its body) and reads at most two, so 500 a call is well
+  inside the document limit; keep a call's bodies under about 8 MiB too (500 × 16 KB). A larger
+  batch is queued a page per mutation, each scheduling the next with the rest:
+
+  ```ts
+  export const queueBlast = internalMutation({
+    args: { blastId: v.id('blasts'), to: v.array(v.string()) },
+    handler: async (ctx, { blastId, to }) => {
+      const blast = (await ctx.db.get(blastId))!
+      const page = await Promise.all(
+        to.slice(0, 200).map(async (address) => ({
+          kind: 'blast.message' as const,
+          to: address,
+          subject: blast.subject,
+          text: blast.body,
+          listUnsubscribe: { url: await unsubscribeUrl(address) },
+        })),
+      )
+      const { cancelled } = await mail.enqueueMany(ctx, `blast:${blastId}`, page)
+      if (!cancelled && to.length > 200) await ctx.scheduler.runAfter(0, internal.blasts.queueBlast, { blastId, to: to.slice(200) })
+    },
+  })
+  ```
+
 - `mail.sendNow(ctx, message)` from an action: one attempt, logged, the result returned. For test
   sends and emails with file bytes (the bytes aren't stored, so those can't be resent from the log).
 - The daily digest (`digest` in the worker; the app's cron calls it) emails the failures nobody was
@@ -206,6 +241,8 @@ OAuth client id and secret, or null), `encryptionSecret`, `siteUrl`, `callbackPa
 | --------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `enqueue(ctx, message)`                                         | mutation         | Queues an email (logged, sent by the drain, retried); returns its id. `message`: `kind`, `to`, `cc`, `replyTo`, `subject`, `html` and/or `text`, `ref`, `scope`, `chain`, `attachments` (names), `listUnsubscribe`, `onSettled`, `guard`, `by`, `sender` (to override the kind's). |
 | `sendNow(ctx, message)`                                         | action           | One attempt, logged, result returned (with a `warning` when a named file was left off); may carry `files` (bytes, not stored).                                                                                                                                                     |
+| `enqueueMany(ctx, batch, messages)`                             | mutation         | Queues up to 500 emails in a batch; per message `{ id, status: 'queued' \| 'failed' }`, `skipped` (recipients already in the batch) or `refused` (with `error`); `cancelled` once the batch is.                                                                                    |
+| `batchCounts(ctx, batch)` / `cancelBatch(ctx, batch)`           | query / mutation | A batch's counts / cancels its queued emails, 500 a call (`more`).                                                                                                                                                                                                                 |
 | `cancelChain(ctx, chain)`                                       | mutation         | Cancels what's still queued in a chain.                                                                                                                                                                                                                                            |
 | `statusFor(ctx, ref, kind?)`                                    | query            | The latest email for a thing, for a badge.                                                                                                                                                                                                                                         |
 | `ready(ctx, sender)` / `noticeAddress(ctx, sender)`             | query            | Whether a line can send / its account's address (never the token).                                                                                                                                                                                                                 |
@@ -250,9 +287,9 @@ take, plain-text emails work, and no router, Vite or WordPress is needed. Adopti
   `sendNow` and the per-line drain, which also paces bulk sends;
 - `convex/gmailConnect.ts` and `src/lib/gmail.ts` (Google sign-in and the Gmail calls) with the
   senders and `@earthdance/mail/core`;
-- later, the blast tables (`emailBlasts`, `emailBlastRecipients`, `emailBlastRuns.ts`,
-  `emailBlastsSend.ts`): a blast becomes "enqueue many with one `scope` (or a future `batch` id)
-  and read counts from the log".
+- the blast's recipient snapshot and its counting (`emailBlastRecipients`, the counting in
+  `emailBlastRuns.ts`): a blast becomes `enqueueMany` a page at a time with one `batch` key,
+  `batchCounts` for its numbers and `cancelBatch` to stop it.
 
 Its kinds and senders go in its own `defineMailConfig`; its Admin gets `MailAdminPage`.
 

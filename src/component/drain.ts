@@ -8,6 +8,7 @@ import { callback } from './schema.js'
 import { notConnected, view, messageView } from './messages.js'
 import { senderDoc } from './senders.js'
 import { readSettings } from './settings.js'
+import { patchMessage } from './batches.js'
 
 const settledCall = v.object({ id: v.id('messages'), onSettled: callback, error: v.optional(v.string()) })
 
@@ -95,7 +96,7 @@ async function failAll(ctx: MutationCtx, senderKey: string, error: string, now: 
       .withIndex('by_sender_due', (q) => q.eq('senderKey', senderKey).eq('status', status))
       .take(500)
     for (const m of rows) {
-      await ctx.db.patch(m._id, { status: 'failed', error, settledAt: now })
+      await patchMessage(ctx, m, { status: 'failed', error, settledAt: now })
       if (m.onSettled) settled.push({ id: m._id, onSettled: m.onSettled, error })
     }
   }
@@ -113,16 +114,16 @@ export const settle = mutation({
     const m = await ctx.db.get(id)
     if (!m || m.status !== 'sending') return null
     if (!error) {
-      await ctx.db.patch(id, { status: 'sent', error: undefined, warning: warning?.slice(0, 1000), sentAt: now, settledAt: now })
+      await patchMessage(ctx, m, { status: 'sent', error: undefined, warning: warning?.slice(0, 1000), sentAt: now, settledAt: now })
       return m.onSettled ? { id, onSettled: m.onSettled } : null
     }
     const { retryMinutes } = await readSettings(ctx)
     const wait = retryMinutes[m.attempts - 1]
     if (wait !== undefined) {
-      await ctx.db.patch(id, { status: 'queued', error: error.slice(0, 1000), nextAttemptAt: now + wait * 60_000 })
+      await patchMessage(ctx, m, { status: 'queued', error: error.slice(0, 1000), nextAttemptAt: now + wait * 60_000 })
       return null
     }
-    await ctx.db.patch(id, { status: 'failed', error: error.slice(0, 1000), settledAt: now })
+    await patchMessage(ctx, m, { status: 'failed', error: error.slice(0, 1000), settledAt: now })
     return m.onSettled ? { id, onSettled: m.onSettled, error } : null
   },
 })
@@ -133,7 +134,7 @@ export const cancel = mutation({
   returns: v.null(),
   handler: async (ctx, { id, now }) => {
     const m = await ctx.db.get(id)
-    if (m && m.status === 'sending') await ctx.db.patch(id, { status: 'cancelled', error: 'No longer needed when it was due.', settledAt: now })
+    if (m && m.status === 'sending') await patchMessage(ctx, m, { status: 'cancelled', error: 'No longer needed when it was due.', settledAt: now })
     return null
   },
 })

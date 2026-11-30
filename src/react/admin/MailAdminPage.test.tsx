@@ -26,6 +26,7 @@ const message: MailMessage = {
   error: 'Gmail said no.',
   ref: { type: 'application', id: 'a1' },
   scope: null,
+  batch: null,
   attachments: [],
   files: [],
   listUnsubscribe: null,

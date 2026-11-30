@@ -103,6 +103,20 @@ export interface MailOptions<C extends MailConfig> {
   batch?: number
 }
 
+/** What enqueueMany did with each message, in order. */
+export type EnqueueManyResult = { id: string; status: 'queued' | 'failed' } | { id: null; status: 'skipped' } | { id: null; status: 'refused'; error: string }
+
+/** A batch's messages by outcome; `queued` includes those being sent. Each message counts once, however often it is retried or resent. */
+export interface BatchCounts {
+  total: number
+  queued: number
+  sent: number
+  failed: number
+  cancelled: number
+  /** When cancelBatch was called, or null. */
+  cancelledAt: number | null
+}
+
 type Queued = { id: string; drain: { leaseId: string; at: number } | null; settled: { error: string; onSettled: { handle: string; context?: unknown } | null } | null }
 
 /** A drain stops and schedules itself again after this long, well inside an action's time limit. */
@@ -113,6 +127,8 @@ const STATE_TTL_MS = 15 * 60_000
 const RETRY_WINDOW_MS = 7 * 24 * 60 * 60_000
 /** Largest file fetched to attach. */
 const MAX_FETCHED_BYTES = 15 * 1024 * 1024
+/** The most enqueueMany takes in one call (the component's MAX_ENQUEUE_MANY). */
+export const MAX_ENQUEUE_MANY = 500
 
 interface Credentials {
   key: string
@@ -293,6 +309,40 @@ export class Mail<C extends MailConfig> {
     const res = await ctx.runMutation(this.component.messages.enqueue, row)
     await this.afterQueued(ctx, row.senderKey, res)
     return res.id
+  }
+
+  /**
+   * Queues many emails as one batch (an email blast), from a mutation, in the caller's transaction:
+   * at most 500 a call (Convex's per-transaction limits: see README), so a large batch is queued a
+   * page per mutation, each scheduling the next. A message to the same recipients as one already
+   * in the batch is skipped, so queueing a page again is harmless. A message the library refuses
+   * (not an address, say) is counted failed in the batch and returned as refused, without failing
+   * the rest. Once the batch is cancelled nothing more is queued and `cancelled` is true.
+   * `batchCounts` reads the outcome; `cancelBatch` stops what hasn't gone.
+   */
+  async enqueueMany(ctx: EnqueueCtx, batch: string, messages: OutgoingMessage<C>[]): Promise<{ cancelled: boolean; results: EnqueueManyResult[] }> {
+    if (messages.length > MAX_ENQUEUE_MANY) throw new Error(`enqueueMany takes at most ${MAX_ENQUEUE_MANY} emails a call; queue the rest in another mutation.`)
+    const prepared = await Promise.all(messages.map((m) => this.prepare(m).catch((err: unknown) => (err instanceof ConvexError ? { refused: errorText(err) } : Promise.reject(err)))))
+    const rows = prepared.flatMap((p) => ('refused' in p ? [] : [(({ now: _now, ...row }) => row)(p)]))
+    const res = await ctx.runMutation(this.component.messages.enqueueMany, { batch, messages: rows, refused: prepared.length - rows.length, now: Date.now() })
+    for (const d of res.drains) await ctx.scheduler.runAt(d.at, this.options.worker.drain, { senderKey: d.senderKey, leaseId: d.leaseId })
+    await this.callSettled(ctx, res.settled)
+    const queued = [...res.results]
+    const results = prepared.map((p): EnqueueManyResult => ('refused' in p ? { id: null, status: 'refused', error: p.refused } : queued.shift()!))
+    return { cancelled: res.cancelled, results }
+  }
+
+  /** A batch's counts, or null when nothing was queued in it. */
+  async batchCounts(ctx: RunQueryCtx, batch: string): Promise<BatchCounts | null> {
+    return await ctx.runQuery(this.component.batches.counts, { key: batch })
+  }
+
+  /**
+   * Cancels a batch: its queued emails are cancelled (onSettled isn't called, as with a chain) and
+   * enqueueMany takes no more for it. 500 a call: call again (or schedule it) while `more`.
+   */
+  async cancelBatch(ctx: RunMutationCtx, batch: string): Promise<{ cancelled: number; more: boolean }> {
+    return await ctx.runMutation(this.component.batches.cancel, { key: batch, now: Date.now() })
   }
 
   /** Schedules the drain a queued email needs, or reports an email that failed at once (no sender connected). */

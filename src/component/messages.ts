@@ -9,6 +9,7 @@ import { ensureDrain } from './lease.js'
 const drainToSchedule = v.object({ leaseId: v.string(), at: v.number() })
 import { callback, fileInfo, listUnsubscribe, messageStatus, ref } from './schema.js'
 import { senderDoc } from './senders.js'
+import { MAX_ENQUEUE_MANY, addCounts, batchDoc, patchMessage, supersede } from './batches.js'
 
 export const messageView = v.object({
   id: v.id('messages'),
@@ -25,6 +26,7 @@ export const messageView = v.object({
   warning: v.union(v.string(), v.null()),
   ref: v.union(ref, v.null()),
   scope: v.union(v.string(), v.null()),
+  batch: v.union(v.string(), v.null()),
   attachments: v.array(v.string()),
   files: v.array(fileInfo),
   listUnsubscribe: v.union(listUnsubscribe, v.null()),
@@ -51,6 +53,7 @@ export function view(m: Doc<'messages'>) {
     warning: m.warning ?? null,
     ref: m.ref ?? null,
     scope: m.scope ?? null,
+    batch: m.batch ?? null,
     attachments: m.attachments ?? [],
     files: m.files ?? [],
     listUnsubscribe: m.listUnsubscribe ?? null,
@@ -86,8 +89,10 @@ const newMessage = {
 
 export const notConnected = (title: string) => `No Google account is connected for ${title}. Connect one in Admin, then retry the failed emails.`
 
+const toTextOf = (m: { to: string[]; cc?: string[] }) => [...m.to, ...(m.cc ?? [])].join(' ').toLowerCase()
+
 async function insert(ctx: MutationCtx, fields: Omit<Doc<'messages'>, '_id' | '_creationTime' | 'toText'>, body: { html: string; text: string }) {
-  const id = await ctx.db.insert('messages', { ...fields, toText: [...fields.to, ...(fields.cc ?? [])].join(' ').toLowerCase() })
+  const id = await ctx.db.insert('messages', { ...fields, toText: toTextOf(fields) })
   await ctx.db.insert('bodies', { messageId: id, ...body })
   return id
 }
@@ -98,7 +103,7 @@ async function cancelQueued(ctx: MutationCtx, chain: string, now: number) {
     .query('messages')
     .withIndex('by_chain', (q) => q.eq('chain', chain).eq('status', 'queued'))
     .collect()
-  for (const m of queued) await ctx.db.patch(m._id, { status: 'cancelled', settledAt: now, error: 'A newer email replaced it.' })
+  for (const m of queued) await patchMessage(ctx, m, { status: 'cancelled', settledAt: now, error: 'A newer email replaced it.' })
   return queued.length
 }
 
@@ -121,6 +126,66 @@ export const enqueue = mutation({
     }
     const id = await insert(ctx, { ...m, status: 'queued', attempts: 0, nextAttemptAt: now }, { html, text })
     return { id, drain: await ensureDrain(ctx, m.senderKey, now, now), settled: null }
+  },
+})
+
+const { now: _now, ...manyMessage } = newMessage
+const settledNow = v.object({ id: v.id('messages'), onSettled: callback, error: v.string() })
+
+/**
+ * Queues many emails in one batch, in one transaction (at most MAX_ENQUEUE_MANY). A message to the
+ * same recipients as one already in the batch is skipped, so a page queued twice queues once.
+ * `refused` counts messages the client turned down (not an address, say) as failed in the batch.
+ * Nothing is queued once the batch is cancelled. Returns, per message, its id and status (or
+ * skipped), the drains to schedule and the onSettled calls for those that failed at once.
+ */
+export const enqueueMany = mutation({
+  args: { batch: v.string(), messages: v.array(v.object(manyMessage)), refused: v.number(), now: v.number() },
+  returns: v.object({
+    cancelled: v.boolean(),
+    results: v.array(v.union(v.object({ id: v.id('messages'), status: v.union(v.literal('queued'), v.literal('failed')) }), v.object({ id: v.null(), status: v.literal('skipped') }))),
+    drains: v.array(v.object({ senderKey: v.string(), leaseId: v.string(), at: v.number() })),
+    settled: v.array(settledNow),
+  }),
+  handler: async (ctx, { batch, messages, refused, now }) => {
+    if (messages.length > MAX_ENQUEUE_MANY) throw new ConvexError(`Queue at most ${MAX_ENQUEUE_MANY} emails at a time.`)
+    if ((await batchDoc(ctx, batch))?.cancelledAt) return { cancelled: true, results: messages.map(() => ({ id: null, status: 'skipped' as const })), drains: [], settled: [] }
+    const connected = new Map<string, boolean>()
+    const isConnected = async (key: string) => {
+      if (!connected.has(key)) connected.set(key, (await senderDoc(ctx, key)) !== null)
+      return connected.get(key)!
+    }
+    const results = []
+    const settled = []
+    for (const { senderTitle, html, text, ...m } of messages) {
+      if (!m.to.length) throw new ConvexError('An email needs a recipient.')
+      const already = await ctx.db
+        .query('messages')
+        .withIndex('by_batch_to', (q) => q.eq('batch', batch).eq('toText', toTextOf(m)))
+        .first()
+      if (already) {
+        results.push({ id: null, status: 'skipped' as const })
+        continue
+      }
+      if (m.chain) await cancelQueued(ctx, m.chain, now)
+      if (await isConnected(m.senderKey)) {
+        results.push({ id: await insert(ctx, { ...m, batch, status: 'queued', attempts: 0, nextAttemptAt: now }, { html, text }), status: 'queued' as const })
+        continue
+      }
+      const error = notConnected(senderTitle)
+      const id = await insert(ctx, { ...m, batch, status: 'failed', attempts: 0, nextAttemptAt: now, error, settledAt: now }, { html, text })
+      results.push({ id, status: 'failed' as const })
+      if (m.onSettled) settled.push({ id, onSettled: m.onSettled, error })
+    }
+    const queued = results.filter((r) => r.status === 'queued').length
+    const failed = results.filter((r) => r.status === 'failed').length
+    await addCounts(ctx, batch, { total: queued + failed + refused, queued, failed: failed + refused })
+    const drains = []
+    for (const [senderKey, ok] of connected) {
+      const drain = ok ? await ensureDrain(ctx, senderKey, now, now) : null
+      if (drain) drains.push({ senderKey, ...drain })
+    }
+    return { cancelled: false, results, drains, settled }
   },
 })
 
@@ -177,7 +242,7 @@ export const getWithBody = query({
   },
 })
 
-const filters = { status: v.optional(messageStatus), senderKey: v.optional(v.string()), kind: v.optional(v.string()), scope: v.optional(v.string()) }
+const filters = { status: v.optional(messageStatus), senderKey: v.optional(v.string()), kind: v.optional(v.string()), scope: v.optional(v.string()), batch: v.optional(v.string()) }
 
 /**
  * The log, newest first, a page at a time. One filter picks the index; the rest filter within it,
@@ -186,16 +251,18 @@ const filters = { status: v.optional(messageStatus), senderKey: v.optional(v.str
 export const list = query({
   args: { paginationOpts: paginationOptsValidator, ...filters },
   returns: paginationResultValidator(messageView),
-  handler: async (ctx, { paginationOpts, status, senderKey, kind, scope }) => {
-    const base = scope
-      ? ctx.db.query('messages').withIndex('by_scope', (q) => q.eq('scope', scope))
-      : status
-        ? ctx.db.query('messages').withIndex('by_status', (q) => q.eq('status', status))
-        : senderKey
-          ? ctx.db.query('messages').withIndex('by_sender', (q) => q.eq('senderKey', senderKey))
-          : kind
-            ? ctx.db.query('messages').withIndex('by_kind', (q) => q.eq('kind', kind))
-            : ctx.db.query('messages')
+  handler: async (ctx, { paginationOpts, status, senderKey, kind, scope, batch }) => {
+    const base = batch
+      ? ctx.db.query('messages').withIndex('by_batch_status', (q) => q.eq('batch', batch))
+      : scope
+        ? ctx.db.query('messages').withIndex('by_scope', (q) => q.eq('scope', scope))
+        : status
+          ? ctx.db.query('messages').withIndex('by_status', (q) => q.eq('status', status))
+          : senderKey
+            ? ctx.db.query('messages').withIndex('by_sender', (q) => q.eq('senderKey', senderKey))
+            : kind
+              ? ctx.db.query('messages').withIndex('by_kind', (q) => q.eq('kind', kind))
+              : ctx.db.query('messages')
     const page = await base
       .order('desc')
       .filter((q) => q.and(status ? q.eq(q.field('status'), status) : true, senderKey ? q.eq(q.field('senderKey'), senderKey) : true, kind ? q.eq(q.field('kind'), kind) : true))
@@ -258,7 +325,7 @@ export const failedSince = query({
 
 /** Queues a failed message again (after its sender was connected or repaired). */
 async function requeue(ctx: MutationCtx, m: Doc<'messages'>, now: number) {
-  await ctx.db.patch(m._id, { status: 'queued', attempts: 0, nextAttemptAt: now, error: undefined, settledAt: undefined, reportedAt: undefined })
+  await patchMessage(ctx, m, { status: 'queued', attempts: 0, nextAttemptAt: now, error: undefined, settledAt: undefined, reportedAt: undefined })
 }
 
 /** Queues again every email from this sender that failed since `since`. Returns how many, and a drain lease to schedule. */
@@ -272,8 +339,9 @@ export const retryFailed = mutation({
       .withIndex('by_status', (q) => q.eq('status', 'failed').gte('_creationTime', since))
       .filter((q) => q.eq(q.field('senderKey'), senderKey))
       .take(500)
-    // Emails sent with file bytes can't be sent again: the bytes weren't kept.
-    const again = failed.filter((m) => !m.files?.length)
+    // Emails sent with file bytes can't be sent again: the bytes weren't kept. A batch email that was
+    // resent is left alone: its copy is the one that counts (and may have gone out).
+    const again = failed.filter((m) => !m.files?.length && !m.superseded)
     for (const m of again) await requeue(ctx, m, now)
     return { count: again.length, drain: again.length ? await ensureDrain(ctx, senderKey, now, now) : null }
   },
@@ -288,6 +356,7 @@ export const resend = mutation({
     if (!m) throw new ConvexError('That email is no longer in the log.')
     if (m.files?.length) throw new ConvexError('This email had files attached that weren’t kept, so it can’t be sent again from here.')
     if (m.status === 'queued' || m.status === 'sending') throw new ConvexError('This email is still being sent.')
+    if (m.superseded) throw new ConvexError('This email was sent again already; resend the newer copy instead.')
     const body = await ctx.db
       .query('bodies')
       .withIndex('by_message', (q) => q.eq('messageId', id))
@@ -301,6 +370,7 @@ export const resend = mutation({
       subject: m.subject,
       ref: m.ref,
       scope: m.scope,
+      batch: m.batch,
       chain: m.chain,
       attachments: m.attachments,
       listUnsubscribe: m.listUnsubscribe,
@@ -311,13 +381,16 @@ export const resend = mutation({
     const connected = (await senderDoc(ctx, m.senderKey)) !== null
     const html = body?.html ?? ''
     const text = body?.text ?? ''
+    await supersede(ctx, m)
     if (!connected) {
       const error = notConnected(senderTitle)
       const newId = await insert(ctx, { ...copy, status: 'failed', attempts: 0, nextAttemptAt: now, error, settledAt: now }, { html, text })
+      if (m.batch) await addCounts(ctx, m.batch, { failed: 1 })
       return { id: newId, drain: null, settled: { error, onSettled: m.onSettled ?? null } }
     }
     if (m.chain) await cancelQueued(ctx, m.chain, now)
     const newId: Id<'messages'> = await insert(ctx, { ...copy, status: 'queued', attempts: 0, nextAttemptAt: now }, { html, text })
+    if (m.batch) await addCounts(ctx, m.batch, { queued: 1 })
     return { id: newId, drain: await ensureDrain(ctx, m.senderKey, now, now), settled: null }
   },
 })
