@@ -80,7 +80,12 @@ const SCOPE_MISSING: Record<GoogleScope, string> = {
 export async function exchangeCode(o: { client: GoogleClient; redirectUri: string; code: string; scope: GoogleScope }): Promise<{ refreshToken: string; email: string }> {
   const body = await tokenRequest({ code: o.code, client_id: o.client.id, client_secret: o.client.secret, redirect_uri: o.redirectUri, grant_type: 'authorization_code' })
   const scopes = String(body.scope ?? '').split(' ')
-  if (!scopes.includes(o.scope)) throw new GoogleError(SCOPE_MISSING[o.scope], false)
+  if (!scopes.includes(o.scope)) {
+    // Google has already granted the rest, and the caller never sees this token, so give the grant back here.
+    const issued = typeof body.refresh_token === 'string' ? body.refresh_token : body.access_token
+    if (typeof issued === 'string') await revoke(issued)
+    throw new GoogleError(SCOPE_MISSING[o.scope], false)
+  }
   if (typeof body.refresh_token !== 'string') throw new GoogleError('Google didn’t hand back a refresh token. Try again.', false)
   // The ID token came straight from Google over HTTPS, so its claims can be read without checking the signature.
   const claims = JSON.parse(
@@ -134,7 +139,7 @@ export function quotaOf(status: number, message: string, reasons: string[]): Goo
   return { daily: reasons.includes('dailyLimitExceeded') || /daily/i.test(message), ...(Number.isNaN(retryAt) ? {} : { retryAt }) }
 }
 
-/** Tells Google the app no longer needs the token. Best effort. */
-export async function revoke(refreshToken: string): Promise<void> {
-  await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(refreshToken)}`, { method: 'POST' }).catch(() => {})
+/** Tells Google the app no longer needs the token (a refresh or access token; either ends the grant). Best effort. */
+export async function revoke(token: string): Promise<void> {
+  await fetch(`https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(token)}`, { method: 'POST' }).catch(() => {})
 }

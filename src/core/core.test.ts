@@ -100,6 +100,31 @@ describe('tokens and Google', () => {
     expect(err).toBeInstanceOf(GoogleError)
     expect((err as GoogleError).auth).toBe(true)
   })
+
+  test('a sign-in without the asked-for scope revokes the token Google just issued, then fails as before', async () => {
+    const google = fakeGoogle({ scope: 'openid email' })
+    vi.stubGlobal('fetch', google.fetch)
+    const err = await exchangeCode({ client: { id: 'id', secret: 'secret' }, redirectUri: 'https://x/cb', code: 'c9', scope: 'https://www.googleapis.com/auth/gmail.send' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(GoogleError)
+    expect((err as GoogleError).message).toBe('Google sign-in didn’t include permission to send email. Try again and tick “Send email on your behalf”.')
+    expect(google.revoked).toEqual(['refresh-c9'])
+  })
+
+  test('without a refresh token the access token is revoked, and a failed revoke leaves the scope error', async () => {
+    const revoked: string[] = []
+    vi.stubGlobal('fetch', async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'at-1', scope: 'openid email' })
+      revoked.push(new URL(url).searchParams.get('token')!)
+      throw new TypeError('network down')
+    })
+    const err = await exchangeCode({ client: { id: 'id', secret: 'secret' }, redirectUri: 'https://x/cb', code: 'c9', scope: 'https://www.googleapis.com/auth/gmail.readonly' }).catch(
+      (e: unknown) => e,
+    )
+    expect(err).toBeInstanceOf(GoogleError)
+    expect((err as GoogleError).message).toBe('Google sign-in didn’t include permission to read email. Try again and tick “View your email messages and settings”.')
+    expect(revoked).toEqual(['at-1'])
+  })
 })
 
 describe('templates', () => {
