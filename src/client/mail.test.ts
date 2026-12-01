@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { emailDocument, emailShell } from '../core/emailHtml.js'
-import { ADMIN, STAFF, app, defined, slept } from '../testing/app.js'
+import { ADMIN, STAFF, app, defined, scopeMissing, slept } from '../testing/app.js'
 import { fakeGoogle, gmailUnavailable, gmailUnauthorized } from '../testing/fakeGoogle.js'
 
 const { api, createTest } = defined
@@ -14,6 +14,7 @@ beforeEach(() => {
   google = fakeGoogle({ email: 'welcome@example.org' })
   vi.stubGlobal('fetch', google.fetch)
   slept.length = 0
+  scopeMissing.length = 0
 })
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -68,12 +69,14 @@ describe('senders', () => {
     expect(back!.location).toContain('error=Google%20sign-in%20was%20cancelled.')
   })
 
-  test('without the send permission, the sign-in is refused', async () => {
+  test('without the send permission, the sign-in is refused and the token goes to onScopeMissing, not revoked', async () => {
     google = fakeGoogle({ scope: 'openid email' })
     vi.stubGlobal('fetch', google.fetch)
     const { t, connect } = await setup()
-    expect((await connect())!.location).toContain('error=')
+    expect((await connect())!.location).toContain('error=Google%20sign-in%20didn%E2%80%99t%20include%20permission%20to%20send%20email.')
     expect((await t.query(api.mailAdmin.senders, { auth: ADMIN })).senders.every((s) => s.sender === null)).toBe(true)
+    expect(google.revoked).toEqual([])
+    expect(scopeMissing).toEqual([{ token: 'refresh-c1', email: 'sender@example.org' }])
   })
 
   test('send as, name and reply-to are checked and used; disconnecting revokes the grant', async () => {

@@ -12,7 +12,7 @@ import type { ComponentApi } from '../component/_generated/component.js'
 import { type BuiltInKind, type MailConfig, type SenderSpec, textProblem } from '../core/config.js'
 import { nextUtcDay } from '../core/quota.js'
 import { emailShell, htmlToText } from '../core/emailHtml.js'
-import { GMAIL_SEND_SCOPE, GoogleError, type GoogleClient, accessToken, authUrl, exchangeCode, gmailSend, revoke } from '../core/google.js'
+import { GMAIL_SEND_SCOPE, GoogleError, type GoogleClient, MissingScopeError, accessToken, authUrl, exchangeCode, gmailSend, revoke } from '../core/google.js'
 import { type ListUnsubscribe, type MimeAttachment, buildMime, listUnsubscribeProblem } from '../core/mime.js'
 import { safeHtml } from '../core/safeHtml.js'
 import { escapeHtml, isEmail, textToHtml } from '../core/text.js'
@@ -87,6 +87,13 @@ export interface MailOptions<C extends MailConfig> {
   callbackPath?: string
   /** Where the browser goes after a sign-in: the app's page for senders. */
   afterConnect: (result: { senderKey?: string; error?: string }) => string
+  /**
+   * A sender sign-in that didn't grant gmail.send still left a live grant for the account. The
+   * library doesn't revoke it (that would end every other sign-in the app has for the account); the
+   * app may, with `revoke(refused.token)` from `@earthdance/mail/core`, when nothing of its own uses
+   * `refused.email`. The admin is sent to `afterConnect` with the error either way.
+   */
+  onScopeMissing?: (ctx: RunActionCtx, refused: MissingScopeError) => Promise<void>
   /** The app's worker (convex/mailWorker.ts re-exporting mail.worker()), for scheduling it. */
   worker: {
     drain: FunctionReference<'action', 'internal', { senderKey: string; leaseId: string }, null>
@@ -758,6 +765,7 @@ export class Mail<C extends MailConfig> {
       })
       return done ? back({ senderKey: done.senderKey }) : back({ error: 'The sign-in took too long. Try again.' })
     } catch (err) {
+      if (err instanceof MissingScopeError) await this.options.onScopeMissing?.(ctx, err)
       return back({ senderKey: pending.senderKey, error: errorText(err) })
     }
   }
