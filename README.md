@@ -154,7 +154,11 @@ example/src    its Admin → Email page, typechecked only
   told about to the address in the settings, from the digest sender or any healthy one, and marks
   them reported. Its own failures are never reported.
 - `mail.cleanup(ctx)` (the app's nightly cleanup) deletes messages and bodies past the retention
-  days (default 183), a batch at a time; call again while `more`.
+  days (default 183), a batch at a time; call again while `more`. It also deletes the per-account send
+  counts (`accountSends`) from before the last 7 days (the daily cap reads only today's), and a batch's
+  counts (`batches`) once the batch is older than the retention days and none of its messages is left
+  in the log. After that `batchCounts` returns null for it, and a cancelled batch's key is forgotten, so
+  use a new key for each batch rather than reusing one.
 
 ## Using it in an app
 

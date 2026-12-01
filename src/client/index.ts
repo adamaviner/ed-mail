@@ -346,7 +346,7 @@ export class Mail<C extends MailConfig> {
     return { cancelled: res.cancelled, results }
   }
 
-  /** A batch's counts, or null when nothing was queued in it. */
+  /** A batch's counts, or null when nothing was queued in it or cleanup deleted it (past the retention days, its emails gone). */
   async batchCounts(ctx: RunQueryCtx, batch: string): Promise<BatchCounts | null> {
     return await ctx.runQuery(this.component.batches.counts, { key: batch })
   }
