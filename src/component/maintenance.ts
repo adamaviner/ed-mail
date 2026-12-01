@@ -3,22 +3,29 @@ import { v } from 'convex/values'
 import { mutation, query } from './_generated/server.js'
 import { messageView, view } from './messages.js'
 import { readSettings } from './settings.js'
+import { utcDay } from '../core/quota.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
+
+/** Send counts kept besides today's: only today's is read (quota.ts); a week is enough to look back on. */
+const SEND_COUNT_DAYS = 7
 
 /**
  * Deletes messages (and their bodies) older than the retention setting, a batch at a time, and
  * sign-ins that were never finished. Queued and sending messages are kept whatever their age.
- * `more` says there is more to delete: call again.
+ * Also deletes send counts from before the last week, and batches older than the retention setting
+ * that no message is left in (a batch with a message still queued keeps its counts).
+ * `deleted` counts the messages; `more` says there is more to delete: call again.
  */
 export const cleanup = mutation({
   args: { now: v.number(), batch: v.optional(v.number()) },
   returns: v.object({ deleted: v.number(), more: v.boolean() }),
   handler: async (ctx, { now, batch = 200 }) => {
     const { retentionDays } = await readSettings(ctx)
+    const cutoff = now - retentionDays * DAY_MS
     const old = await ctx.db
       .query('messages')
-      .withIndex('by_creation_time', (q) => q.lt('_creationTime', now - retentionDays * DAY_MS))
+      .withIndex('by_creation_time', (q) => q.lt('_creationTime', cutoff))
       .take(batch)
     let deleted = 0
     for (const m of old) {
@@ -36,7 +43,24 @@ export const cleanup = mutation({
       .withIndex('by_expiresAt', (q) => q.lt('expiresAt', now))
       .take(batch)
     for (const s of states) await ctx.db.delete(s._id)
-    return { deleted, more: old.length === batch || states.length === batch }
+    const sends = await ctx.db
+      .query('accountSends')
+      .withIndex('by_day', (q) => q.lt('day', utcDay(now - SEND_COUNT_DAYS * DAY_MS)))
+      .take(batch)
+    for (const s of sends) await ctx.db.delete(s._id)
+    // Runs after the messages above, so a batch whose last messages went just now goes in the same run.
+    const batches = await ctx.db
+      .query('batches')
+      .withIndex('by_creation_time', (q) => q.lt('_creationTime', cutoff))
+      .take(batch)
+    for (const b of batches) {
+      const left = await ctx.db
+        .query('messages')
+        .withIndex('by_batch_status', (q) => q.eq('batch', b.key))
+        .first()
+      if (!left) await ctx.db.delete(b._id)
+    }
+    return { deleted, more: [old, states, sends, batches].some((rows) => rows.length === batch) }
   },
 })
 

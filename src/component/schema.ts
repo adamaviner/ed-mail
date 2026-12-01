@@ -41,12 +41,14 @@ export default defineSchema({
     heldReason: v.optional(v.string()),
   }).index('by_key', ['key']),
 
-  /** How many emails a Google account sent on a UTC day, on every line (quota.ts). */
+  /** How many emails a Google account sent on a UTC day, on every line (quota.ts). Cleanup keeps the last week. */
   accountSends: defineTable({
     account: v.string(),
     day: v.string(),
     count: v.number(),
-  }).index('by_account_day', ['account', 'day']),
+  })
+    .index('by_account_day', ['account', 'day'])
+    .index('by_day', ['day']),
 
   /** Google sign-ins in progress: the state sent to Google, hashed. */
   oauthStates: defineTable({
@@ -130,7 +132,7 @@ export default defineSchema({
     updatedBy: v.optional(v.string()),
   }).index('by_key', ['key']),
 
-  /** One row per batch (messages.enqueueMany): its messages counted by status, kept as they change (batches.ts). */
+  /** One row per batch (messages.enqueueMany): its messages counted by status, kept as they change (batches.ts). Cleanup deletes it once its messages have left the log. */
   batches: defineTable({
     key: v.string(),
     total: v.number(),
