@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { defineMailConfig, textProblem } from './config.js'
-import { GoogleError, accessToken, exchangeCode, quotaOf } from './google.js'
+import { GoogleError, MissingScopeError, accessToken, exchangeCode, quotaOf } from './google.js'
 import { nextUtcDay, utcDay } from './quota.js'
 import { emailDocument } from './emailHtml.js'
 import { buildMime, listUnsubscribeProblem } from './mime.js'
@@ -101,29 +101,33 @@ describe('tokens and Google', () => {
     expect((err as GoogleError).auth).toBe(true)
   })
 
-  test('a sign-in without the asked-for scope revokes the token Google just issued, then fails as before', async () => {
-    const google = fakeGoogle({ scope: 'openid email' })
+  test('a sign-in without the asked-for scope throws MissingScopeError carrying the refresh token and account, and revokes nothing', async () => {
+    const google = fakeGoogle({ email: 'Office@Example.org', scope: 'openid email' })
     vi.stubGlobal('fetch', google.fetch)
     const err = await exchangeCode({ client: { id: 'id', secret: 'secret' }, redirectUri: 'https://x/cb', code: 'c9', scope: 'https://www.googleapis.com/auth/gmail.send' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(MissingScopeError)
     expect(err).toBeInstanceOf(GoogleError)
-    expect((err as GoogleError).message).toBe('Google sign-in didn’t include permission to send email. Try again and tick “Send email on your behalf”.')
-    expect(google.revoked).toEqual(['refresh-c9'])
+    expect(err).toMatchObject({
+      message: 'Google sign-in didn’t include permission to send email. Try again and tick “Send email on your behalf”.',
+      auth: false,
+      token: 'refresh-c9',
+      email: 'office@example.org',
+    })
+    expect(google.revoked).toEqual([])
   })
 
-  test('without a refresh token the access token is revoked, and a failed revoke leaves the scope error', async () => {
-    const revoked: string[] = []
+  test('without a refresh token or ID token, MissingScopeError carries the access token and no account', async () => {
+    const urls: string[] = []
     vi.stubGlobal('fetch', async (input: string | URL | Request) => {
-      const url = String(input)
-      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'at-1', scope: 'openid email' })
-      revoked.push(new URL(url).searchParams.get('token')!)
-      throw new TypeError('network down')
+      urls.push(String(input))
+      return Response.json({ access_token: 'at-1', scope: 'openid email' })
     })
     const err = await exchangeCode({ client: { id: 'id', secret: 'secret' }, redirectUri: 'https://x/cb', code: 'c9', scope: 'https://www.googleapis.com/auth/gmail.readonly' }).catch(
       (e: unknown) => e,
     )
-    expect(err).toBeInstanceOf(GoogleError)
-    expect((err as GoogleError).message).toBe('Google sign-in didn’t include permission to read email. Try again and tick “View your email messages and settings”.')
-    expect(revoked).toEqual(['at-1'])
+    expect(err).toBeInstanceOf(MissingScopeError)
+    expect(err).toMatchObject({ message: 'Google sign-in didn’t include permission to read email. Try again and tick “View your email messages and settings”.', token: 'at-1', email: null })
+    expect(urls).toEqual(['https://oauth2.googleapis.com/token'])
   })
 })
 

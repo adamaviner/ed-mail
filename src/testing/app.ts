@@ -46,6 +46,7 @@ export const app = defineTestApp({
 })
 
 export const slept: number[] = []
+export const scopeMissing: { token: string; email: string | null }[] = []
 const worker = {} as MailOptions<typeof config>['worker']
 export const mail: Mail<typeof config> = new Mail(app.components.mail, {
   config,
@@ -53,6 +54,9 @@ export const mail: Mail<typeof config> = new Mail(app.components.mail, {
   encryptionSecret: () => 'client-secret',
   siteUrl: () => 'https://example.convex.site/',
   afterConnect: ({ senderKey, error }) => `https://app.example.org/admin/email?${error ? `error=${encodeURIComponent(error)}` : `connected=${senderKey}`}`,
+  onScopeMissing: async (_ctx, { token, email }) => {
+    scopeMissing.push({ token, email })
+  },
   worker,
   attachments: {
     guide: async () => ({ filename: 'Guide.pdf', contentType: 'application/pdf', data: new Uint8Array([37, 80, 68, 70]) }),

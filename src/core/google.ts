@@ -36,6 +36,24 @@ export class GoogleError extends Error {
   }
 }
 
+/**
+ * A sign-in that didn't grant the asked-for scope. Google has already granted the rest (openid,
+ * email), so `token` is a live grant: the refresh token, or the access token when Google sent none.
+ * The library doesn't revoke it, because revoking any token ends the account's whole grant to the
+ * OAuth client, including other sign-ins the app still uses. The app revokes it with `revoke(token)`
+ * when nothing else of its own uses `email` (null when Google didn't say which account it was).
+ */
+export class MissingScopeError extends GoogleError {
+  constructor(
+    message: string,
+    readonly token: string,
+    readonly email: string | null,
+  ) {
+    super(message, false)
+    this.name = 'MissingScopeError'
+  }
+}
+
 /** Google's sign-in page, asking for the account's email and this one scope. */
 export function authUrl(o: { clientId: string; redirectUri: string; state: string; scope: GoogleScope; loginHint?: string }): string {
   const params = new URLSearchParams({
@@ -81,23 +99,31 @@ export async function exchangeCode(o: { client: GoogleClient; redirectUri: strin
   const body = await tokenRequest({ code: o.code, client_id: o.client.id, client_secret: o.client.secret, redirect_uri: o.redirectUri, grant_type: 'authorization_code' })
   const scopes = String(body.scope ?? '').split(' ')
   if (!scopes.includes(o.scope)) {
-    // Google has already granted the rest, and the caller never sees this token, so give the grant back here.
     const issued = typeof body.refresh_token === 'string' ? body.refresh_token : body.access_token
-    if (typeof issued === 'string') await revoke(issued)
+    if (typeof issued === 'string') throw new MissingScopeError(SCOPE_MISSING[o.scope], issued, signedInEmail(body.id_token))
     throw new GoogleError(SCOPE_MISSING[o.scope], false)
   }
   if (typeof body.refresh_token !== 'string') throw new GoogleError('Google didn’t hand back a refresh token. Try again.', false)
-  // The ID token came straight from Google over HTTPS, so its claims can be read without checking the signature.
-  const claims = JSON.parse(
-    atob(
-      String(body.id_token ?? '')
-        .split('.')[1]
-        ?.replace(/-/g, '+')
-        .replace(/_/g, '/') ?? '',
-    ) || '{}',
-  ) as Record<string, unknown>
-  if (typeof claims.email !== 'string') throw new GoogleError('Google didn’t say which account signed in. Try again.', false)
-  return { refreshToken: body.refresh_token, email: claims.email.toLowerCase() }
+  const email = signedInEmail(body.id_token)
+  if (!email) throw new GoogleError('Google didn’t say which account signed in. Try again.', false)
+  return { refreshToken: body.refresh_token, email }
+}
+
+/** The account in Google's ID token, lowercased, or null. It came straight from Google over HTTPS, so its claims can be read without checking the signature. */
+function signedInEmail(idToken: unknown): string | null {
+  try {
+    const claims = JSON.parse(
+      atob(
+        String(idToken ?? '')
+          .split('.')[1]
+          ?.replace(/-/g, '+')
+          .replace(/_/g, '/') ?? '',
+      ) || '{}',
+    ) as Record<string, unknown>
+    return typeof claims.email === 'string' ? claims.email.toLowerCase() : null
+  } catch {
+    return null
+  }
 }
 
 /** A fresh access token, and when it stops working (ms). Google's last about an hour. */

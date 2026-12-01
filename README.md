@@ -251,7 +251,9 @@ vi.stubGlobal('fetch', google.fetch) // google.sent holds every email, parsed
 `new Mail(components.mail, options)`; `options`: `config`, `google` (a function returning the
 OAuth client id and secret, or null), `encryptionSecret`, `siteUrl`, `callbackPath`, `afterConnect`
 (where Google's callback sends the admin), `worker` (the app's `internal.mailWorker`), named
-`attachments` resolvers, `logUrl` (linked from the digest).
+`attachments` resolvers, `logUrl` (linked from the digest), `onScopeMissing` (optional: a sender sign-in
+that didn't grant gmail.send hands it the `MissingScopeError`, so the app can revoke `token` when
+nothing of its own uses `email`; the library never revokes it).
 
 | Method                                                          | From             | Does                                                                                                                                                                                                                                                                               |
 | --------------------------------------------------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -289,6 +291,14 @@ mode recolours it), `emailDocument` (the whole document with the viewport line; 
 adds it), `htmlToText`, `textToHtml`, `safeHtml`, `escapeHtml`,
 `isEmail`, the MIME builder, and the Google OAuth helpers (`authUrl`, `exchangeCode`,
 `accessToken`, `revoke`) that an app's other Google features (ed-schedule's chef inbox) can share.
+
+When the granted scope lacks the asked-for one, `exchangeCode` throws `MissingScopeError` (a
+`GoogleError`, same message as before) with `token` (the refresh token, or the access token when
+Google sent none) and `email` (the signed-in account, or null). Google has granted the rest, so the
+grant is live; the library doesn't revoke it (since v0.3.2; v0.3.1 did), because revoking any token
+ends the account's whole grant to the OAuth client, including the app's other sign-ins for it. Revoke
+it with `revoke(err.token)` when nothing else of the app uses `err.email`; callers that ignore it
+leave the grant as v0.2.9 did.
 
 ### `@earthdance/mail/react` and `@earthdance/mail/test`
 
