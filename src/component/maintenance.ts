@@ -15,7 +15,9 @@ const SEND_COUNT_DAYS = 7
  * sign-ins that were never finished. Queued and sending messages are kept whatever their age.
  * Also deletes send counts from before the last week, and batches older than the retention setting
  * that no message is left in (a batch with a message still queued keeps its counts).
- * `deleted` counts the messages; `more` says there is more to delete: call again.
+ * `deleted` counts the messages; `more` says there is more to delete: call again. A full page counts
+ * as more only when something on it was deleted, so rows that are kept (the oldest, read first every
+ * time) can't keep a caller that loops on `more` going forever.
  */
 export const cleanup = mutation({
   args: { now: v.number(), batch: v.optional(v.number()) },
@@ -53,14 +55,23 @@ export const cleanup = mutation({
       .query('batches')
       .withIndex('by_creation_time', (q) => q.lt('_creationTime', cutoff))
       .take(batch)
+    let batchesDeleted = 0
     for (const b of batches) {
       const left = await ctx.db
         .query('messages')
         .withIndex('by_batch_status', (q) => q.eq('batch', b.key))
         .first()
-      if (!left) await ctx.db.delete(b._id)
+      if (left) continue
+      await ctx.db.delete(b._id)
+      batchesDeleted++
     }
-    return { deleted, more: [old, states, sends, batches].some((rows) => rows.length === batch) }
+    const pages: [number, number][] = [
+      [old.length, deleted],
+      [states.length, states.length],
+      [sends.length, sends.length],
+      [batches.length, batchesDeleted],
+    ]
+    return { deleted, more: pages.some(([read, gone]) => read === batch && gone > 0) }
   },
 })
 

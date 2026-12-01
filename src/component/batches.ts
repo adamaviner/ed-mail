@@ -53,7 +53,7 @@ export async function supersede(ctx: MutationCtx, m: Doc<'messages'>) {
 
 const countsView = v.object({ total: v.number(), queued: v.number(), sent: v.number(), failed: v.number(), cancelled: v.number(), cancelledAt: v.union(v.number(), v.null()) })
 
-/** A batch's counts (queued includes sending), or null for a batch nothing was queued in. */
+/** A batch's counts (queued includes sending), or null for a batch nothing was queued in, or one cleanup has deleted (maintenance.ts). */
 export const counts = query({
   args: { key: v.string() },
   returns: v.union(countsView, v.null()),

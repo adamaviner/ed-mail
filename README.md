@@ -157,7 +157,8 @@ example/src    its Admin → Email page, typechecked only
   days (default 183), a batch at a time; call again while `more`. It also deletes the per-account send
   counts (`accountSends`) from before the last 7 days (the daily cap reads only today's), and a batch's
   counts (`batches`) once the batch is older than the retention days and none of its messages is left
-  in the log.
+  in the log. After that `batchCounts` returns null for it, and a cancelled batch's key is forgotten, so
+  use a new key for each batch rather than reusing one.
 
 ## Using it in an app
 
